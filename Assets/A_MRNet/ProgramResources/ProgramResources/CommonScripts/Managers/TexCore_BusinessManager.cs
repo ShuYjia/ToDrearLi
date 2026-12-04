@@ -148,7 +148,18 @@ public class TexCore_BusinessManager : MonoBehaviour
     public static void OnClick(GameObject interactionObj/*, string sceneName*/)
     {
         //print("协同触发：" /*+ sceneName + "__"*/ + interactionObj);
-        
+
+        // 业务步骤脚本（ClickObjectStep / GrabStep / PressableButtonStep 等）走的是
+        // 这个单参重载。此前它直接调 activePlane.OnClick，完全绕过两参重载里的
+        // ClickInterceptor，导致 Client 本地就能推进步骤，与 Host 状态分叉。
+        // 这里补同一套收口：Client 只发请求，Host 裁决后继续本地分发；
+        // 单机（ClickInterceptor 为 null）行为与改造前一致。
+        if (ClickInterceptor != null
+            && ClickInterceptor(interactionObj, SceneManager.GetActiveScene().name))
+        {
+            return;
+        }
+
         TexCore_PlaneManager.self.activePlane.OnClick(interactionObj);
         //switch (sceneName)
         //{

@@ -139,7 +139,9 @@ namespace Bpf.Networking
 
             if (manager.IsHost)
             {
-                // Host：占用仲裁后放行，让原来的业务分发在本地执行。
+                // Host：只检查是否被某个 Client 占用（抓取中），不为自己登记占用。
+                // 点击是一次性触发，若登记 used=true 且不释放，Client 之后对同一
+                // 对象的请求会被 HandleInteractionRequest 永久拒绝。
                 BpfObjectStateRegistry.TryGet(id, out BpfObjectState existing);
                 if (existing.used && existing.ownerClientId != manager.LocalClientId)
                 {
@@ -149,7 +151,6 @@ namespace Bpf.Networking
                     return true;
                 }
 
-                BpfObjectStateRegistry.Set(id, true, manager.LocalClientId, existing.value + 1);
                 ClickExecuted++;
                 BpfNetLog.Info(LogTag, "click_executed", "Host 执行业务点击：" + id);
                 return false; // 放行：交给 TexCore 原逻辑执行
@@ -258,6 +259,10 @@ namespace Bpf.Networking
             finally
             {
                 executingForClient = previousExecuting;
+
+                // 点击是一次性触发：执行完立即释放占用，否则该对象此后只属于
+                // 第一个点击者，其他端再也推不动同一步骤。
+                BpfObjectStateRegistry.Set(payload.id, false, 0, existing.value + 1);
             }
 
             BpfNetLog.Info(LogTag, "request_executed",

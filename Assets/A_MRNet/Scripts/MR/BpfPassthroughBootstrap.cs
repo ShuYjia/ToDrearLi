@@ -44,10 +44,12 @@ namespace Bpf.MR
         private static void Apply()
         {
 #if UNITY_ANDROID && !UNITY_EDITOR
+            // PXR_Manager 位于 Unity.XR.PXR 命名空间；这里用全限定名，
+            // 避免在非 Android 平台的编译单元里引入 PICO 包依赖。
             // setter 带值相等检查，场景切换后若底层背景已被重置，
             // 必须先落回 false 才能再次触发 UPxr_SetSeeThroughBackground。
-            PXR_Manager.EnableVideoSeeThrough = false;
-            PXR_Manager.EnableVideoSeeThrough = true;
+            Unity.XR.PXR.PXR_Manager.EnableVideoSeeThrough = false;
+            Unity.XR.PXR.PXR_Manager.EnableVideoSeeThrough = true;
             Debug.Log("[" + LogTag + "] passthrough_enabled scene="
                 + SceneManager.GetActiveScene().name);
 #endif
