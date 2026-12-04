@@ -128,7 +128,35 @@ namespace Bpf.Networking
             BuildUi();
             EnsureEventSystem();
             ApplySceneMode(SceneManager.GetActiveScene().name);
+            ApplyUiLayer(gameObject);
             SceneManager.sceneLoaded += HandleSceneLoaded;
+        }
+
+        /// <summary>
+        /// 把画布及其全部子对象移到 UI 层。
+        ///
+        /// XRUIInputModule 的射线检测只认 UI 层，而运行时 new 出来的
+        /// GameObject 默认落在 Default 层，结果就是面板可见、按钮却点不动。
+        /// 静态控件在 Awake 里统一刷一次，动态生成的房间行在实例化后再刷。
+        /// </summary>
+        private static void ApplyUiLayer(GameObject root)
+        {
+            if (root == null)
+            {
+                return;
+            }
+
+            int uiLayer = LayerMask.NameToLayer("UI");
+            if (uiLayer < 0)
+            {
+                return;
+            }
+
+            Transform[] all = root.GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < all.Length; i++)
+            {
+                all[i].gameObject.layer = uiLayer;
+            }
         }
 
         private void OnDestroy()
@@ -264,6 +292,9 @@ namespace Bpf.Networking
 
             Canvas canvas = gameObject.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.WorldSpace;
+            // 场景里首页 UI 可能带透明遮罩，同 sortingLayer 下按 order 排序，
+            // 默认 0 会被压住：视觉上还能看到面板，射线却先命中遮罩。
+            canvas.sortingOrder = 100;
 
             // XR 指针事件链：TrackedDeviceGraphicRaycaster + 场景里的
             // XRUIInputModule。普通 GraphicRaycaster 收不到 XR 手柄射线。
@@ -274,6 +305,8 @@ namespace Bpf.Networking
 
             Image background = gameObject.AddComponent<Image>();
             background.color = new Color(0.06f, 0.07f, 0.10f, 0.92f);
+            // 背景只负责视觉，不参与射线；否则它会成为整块画布最大的命中面。
+            background.raycastTarget = false;
 
             PlaceInFrontOfUser(immediate: true);
         }
@@ -576,6 +609,7 @@ namespace Bpf.Networking
             GameObject created = Instantiate(roomRowPrefab, roomListContent);
             created.name = key;
             created.SetActive(true); // 模板默认隐藏，实例必须显式激活
+            ApplyUiLayer(created);
             roomRows.Add(created);
             return created;
         }
