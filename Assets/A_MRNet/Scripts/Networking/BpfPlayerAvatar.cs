@@ -172,13 +172,18 @@ namespace Bpf.Networking
         /// <summary>
         /// 找一个能显示中文的 TMP 字体。名牌是运行期对象，拿不到大厅面板的
         /// 缓存，所以这里按“场景已用字体 → TMP fallback → 默认字体”顺序找。
+        ///
+        /// 检测字符必须与 BpfLanLobbyPanel.ResolveCjkFont 保持一致，用“协”“校”。
+        /// 早期这里检测“玩”“家”：SIMHEI SDF 是 Dynamic 字体，“玩”不在预生成
+        /// 字符表里，HasCharacter 默认不尝试补字会返回 false，于是跳过 SIMHEI
+        /// 退回 LiberationSans，名牌上的中文全部渲染成方框。
         /// </summary>
         private static TMP_FontAsset ResolveCjkFont()
         {
             foreach (TextMeshProUGUI candidate in UnityEngine.Object.FindObjectsOfType<TextMeshProUGUI>(true))
             {
                 TMP_FontAsset font = candidate != null ? candidate.font : null;
-                if (font != null && font.HasCharacter('玩') && font.HasCharacter('家'))
+                if (font != null && font.HasCharacter('协') && font.HasCharacter('校'))
                 {
                     return font;
                 }
@@ -188,7 +193,7 @@ namespace Bpf.Networking
             {
                 foreach (TMP_FontAsset fallback in TMP_Settings.fallbackFontAssets)
                 {
-                    if (fallback != null && fallback.HasCharacter('玩') && fallback.HasCharacter('家'))
+                    if (fallback != null && fallback.HasCharacter('协') && fallback.HasCharacter('校'))
                     {
                         return fallback;
                     }
