@@ -155,7 +155,10 @@ namespace Bpf.Networking
             text.alignment = TextAlignmentOptions.Center;
             text.color = color;
 
-            TMP_FontAsset font = TMP_Settings.defaultFontAsset;
+            // 默认字体 LiberationSans SDF 不含中日韩字形，直接用会把“玩家”
+            // 渲染成方块（日志里是 U+25A1 替换告警）。优先挑场景里已加载的
+            // 中文字体，再退回 TMP 的 fallback 列表。
+            TMP_FontAsset font = ResolveCjkFont();
             if (font != null)
             {
                 text.font = font;
@@ -164,6 +167,35 @@ namespace Bpf.Networking
             // 世界空间文本：默认 1 单位=1 米太大，缩到挂牌尺度
             go.transform.localScale = new Vector3(0.02f, 0.02f, 0.02f);
             return go.transform;
+        }
+
+        /// <summary>
+        /// 找一个能显示中文的 TMP 字体。名牌是运行期对象，拿不到大厅面板的
+        /// 缓存，所以这里按“场景已用字体 → TMP fallback → 默认字体”顺序找。
+        /// </summary>
+        private static TMP_FontAsset ResolveCjkFont()
+        {
+            foreach (TextMeshProUGUI candidate in UnityEngine.Object.FindObjectsOfType<TextMeshProUGUI>(true))
+            {
+                TMP_FontAsset font = candidate != null ? candidate.font : null;
+                if (font != null && font.HasCharacter('玩') && font.HasCharacter('家'))
+                {
+                    return font;
+                }
+            }
+
+            if (TMP_Settings.fallbackFontAssets != null)
+            {
+                foreach (TMP_FontAsset fallback in TMP_Settings.fallbackFontAssets)
+                {
+                    if (fallback != null && fallback.HasCharacter('玩') && fallback.HasCharacter('家'))
+                    {
+                        return fallback;
+                    }
+                }
+            }
+
+            return TMP_Settings.defaultFontAsset;
         }
 
         private void Update()

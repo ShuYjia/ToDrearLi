@@ -106,7 +106,9 @@ namespace Bpf.Networking
                 + protocolVersion + Separator
                 + Sanitize(appVersion) + Separator
                 + Sanitize(contentVersion);
-            return Encoding.ASCII.GetBytes(text);
+            // 必须用 UTF-8：ASCII 会把中文房间名/昵称直接替换成 '?'，
+            // 扫描端只能看到 BPF???? 这种结果。
+            return Encoding.UTF8.GetBytes(text);
         }
 
         public static byte[] BuildProbe()
@@ -128,7 +130,8 @@ namespace Bpf.Networking
             string[] parts;
             try
             {
-                parts = Encoding.ASCII.GetString(data, 0, length).Split(Separator);
+                // 与 BuildAdvertisement 对称，按 UTF-8 还原中文房间名与昵称。
+                parts = Encoding.UTF8.GetString(data, 0, length).Split(Separator);
             }
             catch (Exception)
             {
