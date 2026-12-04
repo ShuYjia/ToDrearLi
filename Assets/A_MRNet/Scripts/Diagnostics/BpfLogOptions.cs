@@ -31,7 +31,13 @@ namespace Bpf.Diagnostics
         public const BpfLogLevel DevelopmentMinimumLevel = BpfLogLevel.Debug;
 
         /// <summary>Default level filter for release players.</summary>
-        public const BpfLogLevel ReleaseMinimumLevel = BpfLogLevel.Warning;
+        /// <remarks>
+        /// 局域网多人验收期间临时提到 Info：ladder 需要观察
+        /// Bootstrap.server_started / RoomService.host_started /
+        /// Approval.connection_approved 等 Info 事件，Warning 会把它们全部滤掉。
+        /// 双机验证结束后应改回 Warning。
+        /// </remarks>
+        public const BpfLogLevel ReleaseMinimumLevel = BpfLogLevel.Info;
 
         /// <summary>Maximum sanitized message length before truncation.</summary>
         public static int MaxMessageCharacters = 4000;
