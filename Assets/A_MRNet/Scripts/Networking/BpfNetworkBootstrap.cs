@@ -462,11 +462,16 @@ namespace Bpf.Networking
 
         private void HandleClientConnected(ulong clientId)
         {
-            BpfNetLog.Info(LogTag, "client_connected",
-                "客户端 " + clientId + " 已连接，当前在线 " + networkManager.ConnectedClientsIds.Count);
+            // ConnectedClientsIds 是服务端专属属性，客户端读取会抛 NotServerException。
+            // 这条日志原先在方法入口就拼了在线人数，导致客户端在回调第一行抛异常，
+            // 后面的 NotifyConnected 永远执行不到：房间状态卡在 Connecting，
+            // 15 秒后被 BpfRoomService.Update 的超时逻辑踢出，表现为"连上又离开"。
+            BpfNetLog.Info(LogTag, "client_connected", "客户端 " + clientId + " 已连接");
 
             if (networkManager.IsServer)
             {
+                BpfNetLog.Info(LogTag, "client_count",
+                    "当前在线 " + networkManager.ConnectedClientsIds.Count);
                 if (discovery != null)
                 {
                     discovery.UpdateAdvertisedPlayerCount(networkManager.ConnectedClientsIds.Count);
