@@ -44,6 +44,9 @@ namespace Bpf.Networking
         private const float FollowDistance = 1.15f;
         private const float FollowHeight = -0.18f;
         private const float FollowSpeed = 4f;
+        private const float FollowGapBesideAnchor = 0.04f;
+        // 大厅模式下缩到 0.65 倍，和主页面并排时仍在 PICO 横向视场内。
+        private const float AnchoredCanvasWorldScale = CanvasWorldScale * 0.65f;
 
         private static BpfLanLobbyPanel activePanel;
 
@@ -68,6 +71,7 @@ namespace Bpf.Networking
 
         private GameObject canvasRoot;
         private RectTransform canvasRect;
+        private RectTransform lobbyAnchor;
         private bool compact;
 
         private readonly List<GameObject> roomRows = new List<GameObject>();
@@ -107,8 +111,21 @@ namespace Bpf.Networking
                 canvasRoot.SetActive(visible);
                 if (visible)
                 {
-                    PlaceInFrontOfUser(immediate: true);
+                    RefreshPlacement(immediate: true);
                 }
+            }
+        }
+
+        /// <summary>
+        /// 指定大厅模式下要避让的主页面。面板会贴在锚点右侧，
+        /// 不再用整块 900×640 画布盖住主页面标题和子页切换。
+        /// </summary>
+        public void SetLobbyAnchor(RectTransform anchor)
+        {
+            lobbyAnchor = anchor;
+            if (!compact && canvasRoot != null && canvasRoot.activeSelf)
+            {
+                RefreshPlacement(immediate: true);
             }
         }
 
@@ -267,7 +284,7 @@ namespace Bpf.Networking
                 titleText.text = compact ? "多人协作（进行中）" : "局域网多人协作";
             }
 
-            PlaceInFrontOfUser(immediate: true);
+            RefreshPlacement(immediate: true);
             BpfNetLog.Info(LogTag, compact ? "compact_mode" : "lobby_mode",
                 "面板模式切换：" + sceneName);
 
@@ -352,16 +369,24 @@ namespace Bpf.Networking
             VerticalLayoutGroup lobbyLayout = lobbySection.AddComponent<VerticalLayoutGroup>();
             lobbyLayout.spacing = 8f;
             lobbyLayout.childControlWidth = true;
+            lobbyLayout.childControlHeight = true;
             lobbyLayout.childForceExpandWidth = true;
+            // 输入行保持 36 高，把剩余高度留给房间列表；否则 8 个控件
+            // 会被平均拉高，长标签换行时容易挤到下一行。
+            lobbyLayout.childForceExpandHeight = false;
+
+            LayoutElement lobbySectionLayout = lobbySection.AddComponent<LayoutElement>();
+            lobbySectionLayout.flexibleHeight = 1f;
 
             nicknameInput = CreateInputRow(lobbySection.transform, "昵称", LoadNickname());
             roomNameInput = CreateInputRow(lobbySection.transform, "房间名", "BPF协作房间");
-            hostAddressInput = CreateInputRow(lobbySection.transform, "房主IP（手填选填）", string.Empty);
+            hostAddressInput = CreateInputRow(lobbySection.transform, "房主IP", string.Empty, "手填，选填");
 
             GameObject buttonRow = CreateButtonRow(out createButton, out Button scanButton,
                 out Button joinButton);
             LayoutElement buttonRowLayout = buttonRow.AddComponent<LayoutElement>();
             buttonRowLayout.minHeight = RowHeight;
+            buttonRowLayout.preferredHeight = RowHeight;
 
             CreateRoomList(out roomListContent, out roomRowPrefab);
 
@@ -372,14 +397,19 @@ namespace Bpf.Networking
             actionHorizontal.spacing = 8f;
             actionHorizontal.childControlWidth = true;
             actionHorizontal.childForceExpandWidth = true;
+            actionHorizontal.childControlHeight = true;
+            actionHorizontal.childForceExpandHeight = false;
             LayoutElement actionRowLayout = actionRow.AddComponent<LayoutElement>();
             actionRowLayout.minHeight = RowHeight;
+            actionRowLayout.preferredHeight = RowHeight;
 
             startButton = CreateButton(actionRow.transform, "开始业务");
             leaveButton = CreateButton(actionRow.transform, "离开房间");
 
             statusText = CreateLabel("状态", transform, "进入多人页即就绪：建房或扫描加入", 22,
                 TextAlignmentOptions.Left, new Color(0.75f, 0.85f, 1f));
+            statusText.enableWordWrapping = false;
+            statusText.overflowMode = TextOverflowModes.Ellipsis;
             LayoutElement statusLayout = statusText.gameObject.AddComponent<LayoutElement>();
             statusLayout.minHeight = 30f;
 
@@ -639,6 +669,73 @@ namespace Bpf.Networking
 
         // ------------------------------------------------------------ 摆位
 
+        /// <summary>
+        /// 大厅模式优先贴在 MainPage 右侧；没有锚点或已切到业务场景时，
+        /// 回退到相机前方。紧凑模式仍由 UpdatePlacement 每帧缓跟。
+        /// </summary>
+        private void RefreshPlacement(bool immediate)
+        {
+            if (!compact && lobbyAnchor != null && lobbyAnchor.gameObject.activeInHierarchy)
+            {
+                PlaceBesideAnchor(immediate);
+                return;
+            }
+
+            PlaceInFrontOfUser(immediate);
+        }
+
+        /// <summary>
+        /// 把面板放到锚点右侧。锚点比面板近得多，直接用锚点世界坐标会
+        /// 把面板拉到 0.5m 以内；这里改用相机空间角度换算，让面板保持
+        /// 在 1.15m 的舒适距离，同时不盖住主页面。
+        /// </summary>
+        private void PlaceBesideAnchor(bool immediate)
+        {
+            if (canvasRoot == null || lobbyAnchor == null)
+            {
+                return;
+            }
+
+            Camera cam = Camera.main;
+            if (cam == null)
+            {
+                return;
+            }
+
+            canvasRoot.transform.localScale = Vector3.one * AnchoredCanvasWorldScale;
+
+            Vector3[] corners = new Vector3[4];
+            lobbyAnchor.GetWorldCorners(corners);
+
+            // GetWorldCorners：0 左下、1 左上、2 右上、3 右下。
+            Vector3 rightCenter = (corners[2] + corners[3]) * 0.5f;
+            Vector3 rightLocal = cam.transform.InverseTransformPoint(rightCenter);
+            float rightAngle = Mathf.Atan2(rightLocal.x, Mathf.Max(0.01f, rightLocal.z));
+
+            float panelWidth = canvasRect.rect.width * AnchoredCanvasWorldScale;
+            float leftEdge = Mathf.Tan(rightAngle) * FollowDistance + FollowGapBesideAnchor;
+            Vector3 targetLocal = new Vector3(
+                leftEdge + panelWidth * 0.5f, FollowHeight, FollowDistance);
+            Vector3 target = cam.transform.TransformPoint(targetLocal);
+
+            Quaternion targetRotation = Quaternion.LookRotation(target - cam.transform.position);
+            // 和 PlaceInFrontOfUser 一致，只保留水平朝向，避免面板俯仰。
+            targetRotation = Quaternion.Euler(0f, targetRotation.eulerAngles.y, 0f);
+
+            if (immediate)
+            {
+                canvasRoot.transform.position = target;
+                canvasRoot.transform.rotation = targetRotation;
+                return;
+            }
+
+            canvasRoot.transform.position = Vector3.Lerp(
+                canvasRoot.transform.position, target, Time.deltaTime * FollowSpeed);
+            canvasRoot.transform.rotation = Quaternion.Slerp(
+                canvasRoot.transform.rotation, targetRotation,
+                Time.deltaTime * FollowSpeed);
+        }
+
         /// <summary>把面板摆到主相机前方（大厅模式只摆一次，紧凑模式每帧缓跟）。</summary>
         private void PlaceInFrontOfUser(bool immediate)
         {
@@ -652,6 +749,9 @@ namespace Bpf.Networking
             {
                 return;
             }
+
+            // 从“并排锚定”回退到相机前方时恢复原始尺寸。
+            canvasRoot.transform.localScale = Vector3.one * CanvasWorldScale;
 
             Vector3 forward = cam.transform.forward;
             forward.y = 0f;
@@ -677,9 +777,19 @@ namespace Bpf.Networking
 
         private void UpdatePlacement()
         {
-            if (!compact || canvasRoot == null || !canvasRoot.activeSelf)
+            if (canvasRoot == null || !canvasRoot.activeSelf)
             {
-                return; // 大厅模式：创建时摆好就不动
+                return;
+            }
+
+            if (!compact)
+            {
+                // 主页面可能在用户移动时被 Dashboard 重新摆位，面板持续跟住锚点。
+                if (lobbyAnchor != null && lobbyAnchor.gameObject.activeInHierarchy)
+                {
+                    PlaceBesideAnchor(immediate: false);
+                }
+                return;
             }
 
             Camera cam = Camera.main;
@@ -718,6 +828,10 @@ namespace Bpf.Networking
             horizontal.spacing = 8f;
             horizontal.childControlWidth = true;
             horizontal.childForceExpandWidth = true;
+            // 行高固定 36：childForceExpandHeight 为真时整行会对外声明可伸缩
+            // 高度，多余空间被这一行和房间列表各分一半，按钮条变得异常厚。
+            horizontal.childControlHeight = true;
+            horizontal.childForceExpandHeight = false;
 
             create = CreateButton(row.transform, "创建房间");
             scan = CreateButton(row.transform, "扫描局域网");
@@ -756,22 +870,30 @@ namespace Bpf.Networking
             return button;
         }
 
-        private TMP_InputField CreateInputRow(Transform parent, string label, string initial)
+        private TMP_InputField CreateInputRow(Transform parent, string label, string initial,
+            string placeholder = null)
         {
             GameObject row = new GameObject("输入_" + label, typeof(RectTransform));
             row.transform.SetParent(parent, false);
             HorizontalLayoutGroup horizontal = row.AddComponent<HorizontalLayoutGroup>();
             horizontal.spacing = 8f;
             horizontal.childControlWidth = true;
+            horizontal.childControlHeight = true;
             horizontal.childForceExpandWidth = false;
+            horizontal.childForceExpandHeight = false;
+            LayoutElement rowLayout = row.AddComponent<LayoutElement>();
+            rowLayout.minHeight = RowHeight;
+            rowLayout.preferredHeight = RowHeight;
 
             TextMeshProUGUI labelText = CreateLabel("标签", row.transform, label, 22,
                 TextAlignmentOptions.Left, new Color(0.8f, 0.85f, 0.9f));
+            labelText.enableWordWrapping = false;
+            labelText.overflowMode = TextOverflowModes.Ellipsis;
             LayoutElement labelLayout = labelText.gameObject.AddComponent<LayoutElement>();
             labelLayout.preferredWidth = 150f;
             labelLayout.minHeight = RowHeight;
 
-            TMP_InputField field = CreateInputField("输入框", row.transform, initial, label);
+            TMP_InputField field = CreateInputField("输入框", row.transform, initial, placeholder ?? label);
             LayoutElement fieldLayout = field.gameObject.AddComponent<LayoutElement>();
             fieldLayout.flexibleWidth = 1f;
             fieldLayout.minHeight = RowHeight;
@@ -892,6 +1014,8 @@ namespace Bpf.Networking
 
             TextMeshProUGUI label = CreateLabel("房间名", go.transform, string.Empty, 20,
                 TextAlignmentOptions.Left, Color.white);
+            label.enableWordWrapping = false;
+            label.overflowMode = TextOverflowModes.Ellipsis;
             label.raycastTarget = false;
             RectTransform labelRect = (RectTransform)label.transform;
             labelRect.anchorMin = Vector2.zero;

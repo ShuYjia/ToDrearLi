@@ -21,8 +21,6 @@ public class MainPage : UIPanel
     public GameSubPageId defaultSub = GameSubPageId.SoloPractice;
     public string soloScene = TexCore_LoadScene.BusinessSceneName;
 
-    private GameSubPageId? _currentSub;
-
     private void Awake()
     {
         if (btnSolo != null) btnSolo.OnClicked.AddListener(EnterSoloScene);
@@ -51,13 +49,11 @@ public class MainPage : UIPanel
 
     public void ShowSub(GameSubPageId id)
     {
-        if (_currentSub.HasValue && _currentSub.Value.Equals(id))
-            return;
-
         if (soloRoot != null) soloRoot.SetActive(id == GameSubPageId.SoloPractice);
-        if (coopRoot != null) coopRoot.SetActive(id == GameSubPageId.Coop);
 
-        _currentSub = id;
+        // 旧 MultiScrollView 房间列表是占位内容，已由运行时 BpfLanLobbyPanel
+        // 接管；始终隐藏，避免两套房间 UI 叠在一起。
+        if (coopRoot != null) coopRoot.SetActive(false);
 
         if (id == GameSubPageId.Coop)
         {
@@ -81,6 +77,8 @@ public class MainPage : UIPanel
         Bpf.Networking.BpfLanLobbyPanel panel = Bpf.Networking.BpfLanLobbyPanel.EnsureFor();
         if (panel != null)
         {
+            // 大厅面板挂在主页面下方，避免整块面板盖住标题和单人/多人切换。
+            panel.SetLobbyAnchor((RectTransform)transform);
             panel.SetVisible(true);
         }
     }
