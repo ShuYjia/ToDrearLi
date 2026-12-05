@@ -47,6 +47,11 @@ namespace Bpf.Networking
         private const float FollowGapBesideAnchor = 0.04f;
         // 大厅模式下缩到 0.65 倍，和主页面并排时仍在 PICO 横向视场内。
         private const float AnchoredCanvasWorldScale = CanvasWorldScale * 0.65f;
+        // 并排布局最多占用横向视场的这个比例。单眼视口偏方（PICO 实机）时
+        // 主页面 + 面板会超出 90° 外沿，面板右半截被裁掉，此时改放下方。
+        private const float SideViewportUsage = 0.92f;
+        // 下方布局允许的最小缩放，再小文字就看不清了。
+        private const float MinBelowCanvasWorldScale = CanvasWorldScale * 0.45f;
 
         private static BpfLanLobbyPanel activePanel;
 
@@ -73,6 +78,7 @@ namespace Bpf.Networking
         private RectTransform canvasRect;
         private RectTransform lobbyAnchor;
         private bool compact;
+        private bool placedBelow;
 
         private readonly List<GameObject> roomRows = new List<GameObject>();
         private BpfDiscoveredRoom selectedRoom;
@@ -691,7 +697,7 @@ namespace Bpf.Networking
         /// </summary>
         private void PlaceBesideAnchor(bool immediate)
         {
-            if (canvasRoot == null || lobbyAnchor == null)
+            if (canvasRoot == null || lobbyAnchor == null || canvasRect == null)
             {
                 return;
             }
@@ -701,8 +707,6 @@ namespace Bpf.Networking
             {
                 return;
             }
-
-            canvasRoot.transform.localScale = Vector3.one * AnchoredCanvasWorldScale;
 
             Vector3[] corners = new Vector3[4];
             lobbyAnchor.GetWorldCorners(corners);
@@ -714,6 +718,21 @@ namespace Bpf.Networking
 
             float panelWidth = canvasRect.rect.width * AnchoredCanvasWorldScale;
             float leftEdge = Mathf.Tan(rightAngle) * FollowDistance + FollowGapBesideAnchor;
+
+            // 单眼视口偏方时并排会超视野，面板右半截直接被裁掉；
+            // 这种情况按任务要求优先保证面板完整可用，改放到主页面下方。
+            float halfHorizontal = Mathf.Atan(
+                Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad) * Mathf.Max(0.1f, cam.aspect));
+            float rightEdgeAngle = Mathf.Atan((leftEdge + panelWidth) / FollowDistance);
+            if (rightEdgeAngle > halfHorizontal * SideViewportUsage)
+            {
+                PlaceBelowAnchor(corners, cam, immediate);
+                return;
+            }
+
+            canvasRoot.transform.localScale = Vector3.one * AnchoredCanvasWorldScale;
+            SetPlacedBelow(false);
+
             Vector3 targetLocal = new Vector3(
                 leftEdge + panelWidth * 0.5f, FollowHeight, FollowDistance);
             Vector3 target = cam.transform.TransformPoint(targetLocal);
@@ -736,6 +755,65 @@ namespace Bpf.Networking
                 Time.deltaTime * FollowSpeed);
         }
 
+        /// <summary>
+        /// 横向放不下并排布局时，把面板放到主页面下方：横向对齐主页面中心，
+        /// 上边缘贴着主页面底边，两块可见矩形不重叠，且面板完整落在视口内。
+        /// 纵向还放不下时按比例缩小，最多缩到 MinBelowCanvasWorldScale。
+        /// </summary>
+        private void PlaceBelowAnchor(Vector3[] corners, Camera cam, bool immediate)
+        {
+            Vector3 bottomCenter = (corners[0] + corners[3]) * 0.5f;
+            Vector3 bottomLocal = cam.transform.InverseTransformPoint(bottomCenter);
+
+            float bottomX = Mathf.Tan(Mathf.Atan2(bottomLocal.x, Mathf.Max(0.01f, bottomLocal.z))) * FollowDistance;
+            float bottomY = Mathf.Tan(Mathf.Atan2(bottomLocal.y, Mathf.Max(0.01f, bottomLocal.z))) * FollowDistance;
+            float viewportBottom = -Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad * SideViewportUsage) * FollowDistance;
+
+            float scale = AnchoredCanvasWorldScale;
+            float panelHeight = canvasRect.rect.height * scale;
+            float room = bottomY - FollowGapBesideAnchor - viewportBottom;
+            if (room > 0.05f && panelHeight > room)
+            {
+                scale = Mathf.Max(MinBelowCanvasWorldScale, scale * room / panelHeight);
+                panelHeight = canvasRect.rect.height * scale;
+            }
+
+            canvasRoot.transform.localScale = Vector3.one * scale;
+            SetPlacedBelow(true);
+
+            Vector3 targetLocal = new Vector3(
+                bottomX, bottomY - FollowGapBesideAnchor - panelHeight * 0.5f, FollowDistance);
+            Vector3 target = cam.transform.TransformPoint(targetLocal);
+            Quaternion targetRotation = Quaternion.LookRotation(target - cam.transform.position);
+            targetRotation = Quaternion.Euler(0f, targetRotation.eulerAngles.y, 0f);
+
+            if (immediate)
+            {
+                canvasRoot.transform.position = target;
+                canvasRoot.transform.rotation = targetRotation;
+                return;
+            }
+
+            canvasRoot.transform.position = Vector3.Lerp(
+                canvasRoot.transform.position, target, Time.deltaTime * FollowSpeed);
+            canvasRoot.transform.rotation = Quaternion.Slerp(
+                canvasRoot.transform.rotation, targetRotation,
+                Time.deltaTime * FollowSpeed);
+        }
+
+        /// <summary>摆位方式变化时记一条日志，方便在 PICO 日志里确认走了哪条分支。</summary>
+        private void SetPlacedBelow(bool below)
+        {
+            if (placedBelow == below)
+            {
+                return;
+            }
+
+            placedBelow = below;
+            BpfNetLog.Info(LogTag, "lobby_placement",
+                below ? "视口放不下并排布局，面板改放主页面下方" : "面板贴在主页面右侧");
+        }
+
         /// <summary>把面板摆到主相机前方（大厅模式只摆一次，紧凑模式每帧缓跟）。</summary>
         private void PlaceInFrontOfUser(bool immediate)
         {
@@ -752,6 +830,7 @@ namespace Bpf.Networking
 
             // 从“并排锚定”回退到相机前方时恢复原始尺寸。
             canvasRoot.transform.localScale = Vector3.one * CanvasWorldScale;
+            SetPlacedBelow(false);
 
             Vector3 forward = cam.transform.forward;
             forward.y = 0f;
