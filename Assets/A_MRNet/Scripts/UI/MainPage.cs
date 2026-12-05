@@ -16,7 +16,6 @@ public class MainPage : UIPanel
     public PressableButton btnSoloTab;
 
     public GameObject soloRoot;
-    public GameObject coopRoot;
 
     public GameSubPageId defaultSub = GameSubPageId.SoloPractice;
     public string soloScene = TexCore_LoadScene.BusinessSceneName;
@@ -27,7 +26,6 @@ public class MainPage : UIPanel
         if (btnCoop != null) btnCoop.OnClicked.AddListener(() => ShowSub(GameSubPageId.Coop));
 
         if (soloRoot != null) soloRoot.SetActive(false);
-        if (coopRoot != null) coopRoot.SetActive(false);
     }
 
     private void OnEnable()
@@ -51,10 +49,6 @@ public class MainPage : UIPanel
     {
         if (soloRoot != null) soloRoot.SetActive(id == GameSubPageId.SoloPractice);
 
-        // 旧 MultiScrollView 房间列表是占位内容，已由运行时 BpfLanLobbyPanel
-        // 接管；始终隐藏，避免两套房间 UI 叠在一起。
-        if (coopRoot != null) coopRoot.SetActive(false);
-
         if (id == GameSubPageId.Coop)
         {
             EnterCoopLobby();
@@ -69,7 +63,7 @@ public class MainPage : UIPanel
     /// <summary>
     /// 多人子页首次打开：确保联机网络根存在，并搭出大厅面板。
     /// 面板是自带 DontDestroyOnLoad 世界空间画布的运行期对象（阶段 5 起），
-    /// 不依赖 coopRoot 的 Canvas——业务场景切换后仍存活，校准因此可用。
+    /// 不挂在主页面画布下——业务场景切换后仍存活，校准因此可用。
     /// </summary>
     private void EnterCoopLobby()
     {

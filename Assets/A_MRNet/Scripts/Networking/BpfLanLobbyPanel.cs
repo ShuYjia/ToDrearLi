@@ -14,7 +14,7 @@ namespace Bpf.Networking
     /// 局域网大厅面板（运行期 uGUI + TMP 搭建，自带世界空间画布）。
     ///
     /// 阶段 5 变更（设备可操作性，原 runbook 已知限制第 3 条）：
-    ///   - 不再寄宿在 MainPage.coopRoot 下（那个画布没有 GraphicRaycaster，
+    ///   - 不再寄宿在 MainPage 的画布下（那个画布没有 GraphicRaycaster，
     ///     uGUI 收不到 XR 指针事件）；改为自建 DontDestroyOnLoad 世界空间
     ///     画布 + TrackedDeviceGraphicRaycaster，直接吃场景里已有的
     ///     XRUIInputModule 事件链；
