@@ -49,6 +49,14 @@ namespace Bpf.Networking
 
             BpfNetLog.Info("Bpf|Session", "spawned",
                 "会话状态对象已同步（阶段=" + Phase + "，isServer=" + IsServer + "）");
+
+            // 晚加入且当前正处校准阶段：补一次采集提示。
+            // BeginCalibration 里的 RaisePointHint 是本地静态事件，只有 Host 收得到，
+            // 不补的话本机采集器 awaiting 恒为 0，扣扳机永远没反应。
+            if (!IsServer && Phase == BpfSessionPhase.Calibrating)
+            {
+                BpfSessionCalibration.NotifyPointHint(1);
+            }
         }
 
         public override void OnNetworkDespawn()
@@ -88,6 +96,14 @@ namespace Bpf.Networking
             if (BpfNetworkBootstrap.Instance != null)
             {
                 BpfNetworkBootstrap.Instance.SetSessionPhase((BpfSessionPhase)current);
+            }
+
+            // Client 侧补发采集提示：BeginCalibration 里的 RaisePointHint 是本地静态
+            // 事件，只有 Host 会收到。Client 只同步到阶段，采集器不会进入等待状态，
+            // 表现为扣扳机毫无反应、阶段永远停在 Calibrating。
+            if (!IsServer && (BpfSessionPhase)current == BpfSessionPhase.Calibrating)
+            {
+                BpfSessionCalibration.NotifyPointHint(1);
             }
         }
     }
