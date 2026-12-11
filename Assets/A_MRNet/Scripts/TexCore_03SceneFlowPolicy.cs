@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Bpf.Networking;
 using MixedReality.Toolkit.SpatialManipulation;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -343,6 +344,12 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
     private void EnforceM08UnpackSequence()
     {
         if (!m08UnpackGuardConfigured)
+        {
+            return;
+        }
+
+        // 联机时步骤序号只能由 Host 写；Client 跟随镜像。
+        if (!BpfStepAuthority.IsAuthorityForFlow())
         {
             return;
         }
@@ -839,6 +846,13 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
 
     private bool TryAdvanceCompletedTopic(string completedTopicName)
     {
+        // 联机时题目推进只能由 Host 产生；Client 等题目状态镜像切题，
+        // 否则两端各自 NextTopic，活动题目会分叉。
+        if (!BpfStepAuthority.IsAuthorityForFlow())
+        {
+            return false;
+        }
+
         foreach (NodePanelBase node in nodePanels)
         {
             NextAdvanceMode mode = ResolveNextAdvance(node, completedTopicName);
@@ -902,6 +916,12 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
     private void SkipEmptyActiveSteps()
     {
         if (stepObjects == null || stepObjects.interacterObjs == null)
+        {
+            return;
+        }
+
+        // 联机时自动跳步骤与切题由 Host 独占，Client 会因此与 Host 分叉。
+        if (!BpfStepAuthority.IsAuthorityForFlow())
         {
             return;
         }

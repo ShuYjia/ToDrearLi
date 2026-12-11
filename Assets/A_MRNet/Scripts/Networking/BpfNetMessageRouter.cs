@@ -54,6 +54,8 @@ namespace Bpf.Networking
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.ObjectSnapshot, BpfTexCoreNetworkBridge.HandleObjectSnapshot);
             messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.SessionSnapshotRequest, BpfTexCoreNetworkBridge.HandleSnapshotRequest);
+            messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.InteractiveRequest, BpfInteractiveObject.HandleInteractiveRequest);
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.InteractiveResult, BpfInteractiveObject.HandleInteractiveResult);

@@ -1,3 +1,4 @@
+using Bpf.Networking;
 using MixedReality.Toolkit;
 using MixedReality.Toolkit.SpatialManipulation;
 using UnityEngine;
@@ -9,7 +10,7 @@ using UnityEngine.XR.Interaction.Toolkit;
 /// </summary>
 [DisallowMultipleComponent]
 [RequireComponent(typeof(ObjectManipulator))]
-public sealed class TexCore_GrabStep : TexCore_InteracterBase
+public sealed class TexCore_GrabStep : TexCore_InteracterBase, IBpfNetworkStepReporter
 {
     [SerializeField] private bool resetWhenInactive = true;
     [SerializeField] private GameObject activateOnGrab;
@@ -109,12 +110,43 @@ public sealed class TexCore_GrabStep : TexCore_InteracterBase
             return;
         }
 
+        // 联机：Client 只上报，抓取本身仍由 BpfInteractiveObject 仲裁。
+        if (BpfStepAuthority.BeginUserCompletion(gameObject, "grab") != BpfStepVerdict.Local)
+        {
+            return;
+        }
+
         completed = true;
         if (activateOnGrab != null)
         {
             activateOnGrab.SetActive(true);
         }
         TexCore_BusinessManager.OnClick(gameObject);
+    }
+
+    public void ApplyRemoteCompletion(ulong senderClientId)
+    {
+        if (completed)
+        {
+            return;
+        }
+
+        // 与本地抓起后的状态保持一致：只置完成，不做 ApplyInteractionState，
+        // 否则会把报告器的 Renderer/Collider 一并关掉（那是“未激活”的表现）。
+        completed = true;
+        stepActive = false;
+        if (activateOnGrab != null)
+        {
+            activateOnGrab.SetActive(true);
+        }
+    }
+
+    public void MarkCompletedByNetwork()
+    {
+        if (state != FinishState.已完成)
+        {
+            SetState(FinishState.已完成);
+        }
     }
 
     private void ApplyInteractionState()

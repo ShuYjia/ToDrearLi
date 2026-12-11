@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Bpf.Networking;
 using UnityEngine;
 
 public interface ITexCoreUserCompletionStatus
@@ -23,7 +24,8 @@ public interface ITexCoreProgressStatus
 /// required reporters have already reached their completed state.
 /// </summary>
 [DisallowMultipleComponent]
-public sealed class TexCore_ModuleCompletionGateStep : TexCore_InteracterBase
+public sealed class TexCore_ModuleCompletionGateStep : TexCore_InteracterBase,
+    IBpfNetworkStepReporter
 {
     [SerializeField] private List<TexCore_InteracterBase> requiredSteps = new List<TexCore_InteracterBase>();
     [SerializeField] private string incompleteMessage = "请先完成本模块前置步骤";
@@ -194,9 +196,36 @@ public sealed class TexCore_ModuleCompletionGateStep : TexCore_InteracterBase
 
     private void CompleteFromGate()
     {
+        // 联机：Client 的闸门由镜像驱动，不本地推进业务；
+        // 真正的完成由 Host 在满足同一组前置后执行。
+        if (BpfStepAuthority.BeginUserCompletion(gameObject, "module_gate") != BpfStepVerdict.Local)
+        {
+            return;
+        }
+
         completed = true;
         stepActive = false;
         TexCore_FocusHighlight.ClearFor(this);
         TexCore_BusinessManager.OnClick(gameObject);
+    }
+
+    public void ApplyRemoteCompletion(ulong senderClientId)
+    {
+        if (completed)
+        {
+            return;
+        }
+
+        completed = true;
+        stepActive = false;
+        TexCore_FocusHighlight.ClearFor(this);
+    }
+
+    public void MarkCompletedByNetwork()
+    {
+        if (state != FinishState.已完成)
+        {
+            SetState(FinishState.已完成);
+        }
     }
 }

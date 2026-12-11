@@ -384,6 +384,33 @@ public class Panel_Select : PanelTopicBase,IGetData
         }
     }
 
+    /// <summary>
+    /// 联机同步：按 Host 下发的 steps 还原选项选中视觉。
+    /// 直接写 state 再 SetSprite，避免走 SetState 触发点击音与 ClickEvent。
+    /// </summary>
+    public override void RefreshSelectionVisuals()
+    {
+        if (itemParent == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < itemParent.childCount; i++)
+        {
+            Transform child = itemParent.GetChild(i);
+            TexCore_UISelect select = child.GetComponentInChildren<TexCore_UISelect>(true);
+            if (select == null)
+            {
+                continue;
+            }
+
+            bool selected = steps != null && steps.Contains(child.name);
+            select.state = selected ? SelectState.Click : SelectState.Nomal;
+            select.isSelect = selected;
+            select.SetSprite();
+        }
+    }
+
     public TexCore_DataClass GetData()
     {
         datas.selfDatas = new List<SelfDataBase>();

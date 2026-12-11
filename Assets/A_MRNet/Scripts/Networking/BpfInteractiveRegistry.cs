@@ -75,6 +75,31 @@ namespace Bpf.Networking
         }
 
         /// <summary>
+        /// 运行时生成的可抓取物（06 货架装配等）在 AddComponent&lt;ObjectManipulator&gt;
+        /// 之后调用：补挂 BpfInteractiveObject 并进入注册表。
+        /// 场景加载时的 ScanActiveScene 只在切场景那一刻扫一次，看不到运行期生成物。
+        /// </summary>
+        public static void EnsureRuntimeRegistration(GameObject target)
+        {
+            if (!Application.isPlaying || target == null)
+            {
+                return;
+            }
+
+            if (target.GetComponent<BpfInteractiveObject>() != null)
+            {
+                return;
+            }
+
+            if (target.GetComponent<ObjectManipulator>() == null)
+            {
+                return; // 没有抓取能力的物体不进抓取注册表
+            }
+
+            target.AddComponent<BpfInteractiveObject>();
+        }
+
+        /// <summary>
         /// 扫描当前场景：给带 ObjectManipulator 且没有 BpfInteractiveObject
         /// 的物体自动挂载。包含未激活物体（业务脚本可能稍后激活）。
         /// </summary>

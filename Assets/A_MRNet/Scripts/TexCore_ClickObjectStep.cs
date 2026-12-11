@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Bpf.Networking;
 using MixedReality.Toolkit.SpatialManipulation;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
@@ -12,7 +13,8 @@ using Bpf.Diagnostics;
 /// when the user clicks or grabs/releases the object while its step is active.
 /// </summary>
 [DisallowMultipleComponent]
-public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUserCompletionStatus
+public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUserCompletionStatus,
+    IBpfNetworkStepReporter
 {
     [SerializeField] private GameObject interactionSource;
     [SerializeField] private bool completeOnMouseClick = true;
@@ -256,6 +258,12 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
             return;
         }
 
+        // 联机：Client 只上报，本地状态等 Host 执行后的镜像追平。
+        if (BpfStepAuthority.BeginUserCompletion(gameObject, "click_object") != BpfStepVerdict.Local)
+        {
+            return;
+        }
+
         completed = true;
         userCompleted = true;
         stepActive = false;
@@ -263,6 +271,32 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
         SetGuidanceVisible(false);
         TexCore_08BackpackController.NotifyStepEnded(gameObject);
         TexCore_BusinessManager.OnClick(gameObject);
+    }
+
+    /// <summary>Host 侧：某客户端完成了这一步，把本机同一份报告器补成已完成。</summary>
+    public void ApplyRemoteCompletion(ulong senderClientId)
+    {
+        if (completed)
+        {
+            return;
+        }
+
+        completed = true;
+        userCompleted = true;
+        stepActive = false;
+        ApplyInteractionState();
+        SetGuidanceVisible(false);
+        TexCore_08BackpackController.NotifyStepEnded(gameObject);
+    }
+
+    /// <summary>Client 侧：Host 已经走过的步骤在本机标记为已完成。</summary>
+    public void MarkCompletedByNetwork()
+    {
+        userCompleted = true;
+        if (state != FinishState.已完成)
+        {
+            SetState(FinishState.已完成);
+        }
     }
 
     private void CacheSourceComponents()

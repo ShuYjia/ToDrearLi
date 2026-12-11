@@ -280,6 +280,128 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
         
     }
 
+    // ------------------------------------------------------------ 联机状态
+
+    /// <summary>
+    /// 联机同步用：把当前题目的已选答案 / 已完成步骤编码成一个字符串，
+    /// 供 Host 随题目状态镜像一起下发。默认以 '|' 连接。
+    /// </summary>
+    public virtual string BuildSelectionState()
+    {
+        if (steps == null || steps.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        return string.Join("|", steps);
+    }
+
+    /// <summary>
+    /// Client 侧网络状态应用入口。Host 的权威状态落到本地面板时，必须同时刷新
+    /// 标题、下一步按钮、步骤物体状态与选项视觉，否则只改数字字段会让 UI 与实际
+    /// 判定不一致（改造前的桥接只赋 stepIndex/haveScore/isSubmit）。
+    /// </summary>
+    public virtual void ApplyNetworkState(
+        int step, int score, int errors, bool submitted, string selection)
+    {
+        // Start 还没跑：题目数据尚未解析、节点/题目序号也还没算出来，
+        // 此时写 stepIndex 会在 hintTexts 与物体状态广播处出错。下一帧镜像还会再来。
+        if (topicData == null || !topicIndexesResolved)
+        {
+            return;
+        }
+
+        int clampedStep = Mathf.Max(0, step);
+        bool submitChanged = isSubmit != submitted;
+        bool selectionChanged = !string.Equals(
+            BuildSelectionState(), selection ?? string.Empty);
+        bool changed = stepIndex != clampedStep || haveScore != score || errorNum != errors
+            || submitChanged || selectionChanged;
+        if (!changed)
+        {
+            // 镜像每 0.5s 一次，没有变化时不能重复广播“设置物体状态”，
+            // 否则步骤报告器会反复走 UnFinished，把已经摆好的物体重置回原位。
+            return;
+        }
+
+        stepIndex = clampedStep;
+        haveScore = score;
+        errorNum = errors;
+        isSubmit = submitted;
+
+        ApplySelectionState(selection);
+        RefreshSelectionVisuals();
+
+        if (btn_Next != null)
+        {
+            btn_Next.SetActive(isSubmit);
+        }
+
+        RefreshHeaderForStep();
+        NotifyStepVoiceChanged();
+
+        if (submitChanged && isSubmit)
+        {
+            // Host 已判定提交：本机把当前步骤的物体状态推到“已完成”，
+            // 与 Submit 的收尾保持一致（选项碰撞体在题目脚本里另行处理）。
+            TexCore_EventCenter.Broadcast(TexCore_EventType.触发物体, nodeIndex, topicIndex, 0);
+        }
+
+        // 让步骤物体按 Host 的步骤序号重新判定：之前的已完成、当前的等待触发、
+        // 之后的未完成。这条广播与面板 Start 使用的是同一个事件。
+        TexCore_EventCenter.Broadcast(
+            TexCore_EventType.设置物体状态, nodeIndex, topicIndex, stepIndex);
+
+        TexCore_StepObj stepObj = TexCore_StepObj.self;
+        if (stepObj != null)
+        {
+            stepObj.ApplyNetworkStepProgress(nodeIndex, topicIndex, stepIndex);
+        }
+    }
+
+    /// <summary>把 Host 下发的选择串还原成本地 steps 列表。</summary>
+    protected virtual void ApplySelectionState(string selection)
+    {
+        if (string.IsNullOrEmpty(selection))
+        {
+            steps = new List<string>();
+            return;
+        }
+
+        steps = new List<string>(selection.Split('|'));
+    }
+
+    /// <summary>
+    /// 选项/步骤视觉刷新钩子。基类不做事；选择题等题型重写它把选中态画出来。
+    /// </summary>
+    public virtual void RefreshSelectionVisuals()
+    {
+    }
+
+    /// <summary>按当前 stepIndex 刷新标题与语音，避免步骤前进了标题还停在旧步骤。</summary>
+    private void RefreshHeaderForStep()
+    {
+        if (topicData == null || topicData.hintTexts == null ||
+            stepIndex < 0 || stepIndex >= topicData.hintTexts.Count)
+        {
+            return;
+        }
+
+        if (isHeadline)
+        {
+            if (topicTitle != null)
+            {
+                topicTitle.text = topicData.hintTexts[stepIndex];
+            }
+        }
+        else
+        {
+            TexCore_EventCenter.Broadcast<bool>(TexCore_EventType.开关标题, true);
+            TexCore_EventCenter.Broadcast<string>(
+                TexCore_EventType.显示标题, topicData.hintTexts[stepIndex]);
+        }
+    }
+
     public IEnumerator PanelInit()
     {
        

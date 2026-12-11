@@ -30,7 +30,7 @@ namespace Bpf.Networking
 
         [Header("版本")]
         [Tooltip("协议版本。载荷结构变更时必须 +1，旧客户端将被拒绝。")]
-        public int protocolVersion = 1;
+        public int protocolVersion = 2;
 
         public string appVersion = "1.0.0";
         public string contentVersion = "1.0.0";

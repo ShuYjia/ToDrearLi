@@ -1,3 +1,4 @@
+using Bpf.Networking;
 using MixedReality.Toolkit;
 using MixedReality.Toolkit.SpatialManipulation;
 using UnityEngine;
@@ -10,7 +11,8 @@ using Bpf.Diagnostics;
 /// operation topic and step-state system.
 /// </summary>
 [DisallowMultipleComponent]
-public sealed class TexCore_OrderedPlacementStep : TexCore_InteracterBase, ITexCoreUserCompletionStatus
+public sealed class TexCore_OrderedPlacementStep : TexCore_InteracterBase, ITexCoreUserCompletionStatus,
+    IBpfNetworkStepReporter
 {
     private const int GuideCircleSegments = 48;
 
@@ -366,6 +368,12 @@ public sealed class TexCore_OrderedPlacementStep : TexCore_InteracterBase, ITexC
             return;
         }
 
+        // 联机：Client 只上报，不本地吸附、不改步骤状态；落点由 Host 裁决后广播。
+        if (BpfStepAuthority.BeginUserCompletion(gameObject, "placement") != BpfStepVerdict.Local)
+        {
+            return;
+        }
+
         SnapToTarget();
         completed = true;
         stepActive = false;
@@ -377,6 +385,34 @@ public sealed class TexCore_OrderedPlacementStep : TexCore_InteracterBase, ITexC
         }
         TexCore_08BackpackController.NotifyStepEnded(gameObject);
         TexCore_BusinessManager.OnClick(gameObject);
+    }
+
+    public void ApplyRemoteCompletion(ulong senderClientId)
+    {
+        if (completed)
+        {
+            return;
+        }
+
+        SnapToTarget();
+        completed = true;
+        stepActive = false;
+        userCompleted = true;
+        SetGuidanceVisible(false);
+        if (!completeWhenWithinTolerance)
+        {
+            SetManipulationEnabled(false);
+        }
+        TexCore_08BackpackController.NotifyStepEnded(gameObject);
+    }
+
+    public void MarkCompletedByNetwork()
+    {
+        userCompleted = true;
+        if (state != FinishState.已完成)
+        {
+            SetState(FinishState.已完成);
+        }
     }
 
     private void CompleteAtTarget(bool snapToTarget)

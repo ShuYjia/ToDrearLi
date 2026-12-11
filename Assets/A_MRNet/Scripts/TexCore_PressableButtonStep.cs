@@ -1,3 +1,4 @@
+using Bpf.Networking;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -8,7 +9,8 @@ using Bpf.Diagnostics;
 /// </summary>
 [DisallowMultipleComponent]
 [RequireComponent(typeof(PressableButton))]
-public sealed class TexCore_PressableButtonStep : TexCore_InteracterBase
+public sealed class TexCore_PressableButtonStep : TexCore_InteracterBase,
+    IBpfNetworkStepReporter
 {
     private PressableButton pressableButton;
     [SerializeField] private bool showGuidance = true;
@@ -133,11 +135,38 @@ public sealed class TexCore_PressableButtonStep : TexCore_InteracterBase
             return;
         }
 
+        // 联机：Client 只上报，本地不改步骤状态。
+        if (BpfStepAuthority.BeginUserCompletion(gameObject, "pressable") != BpfStepVerdict.Local)
+        {
+            return;
+        }
+
         completed = true;
         stepActive = false;
         ApplyInteractionState();
         SetGuidanceVisible(false);
         TexCore_BusinessManager.OnClick(gameObject);
+    }
+
+    public void ApplyRemoteCompletion(ulong senderClientId)
+    {
+        if (completed)
+        {
+            return;
+        }
+
+        completed = true;
+        stepActive = false;
+        ApplyInteractionState();
+        SetGuidanceVisible(false);
+    }
+
+    public void MarkCompletedByNetwork()
+    {
+        if (state != FinishState.已完成)
+        {
+            SetState(FinishState.已完成);
+        }
     }
 
     private void ApplyInteractionState()

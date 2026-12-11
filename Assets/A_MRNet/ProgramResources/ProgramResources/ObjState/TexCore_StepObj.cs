@@ -5,6 +5,7 @@ using System;
 using Unity.VisualScripting;
 using TMPro;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 [Serializable]
 public class NodeObjs
@@ -60,10 +61,18 @@ public class StepObjs
 
 public class TexCore_StepObj : MonoBehaviour
 {
+    /// <summary>场景内唯一的步骤表（联机补齐时按它定位报告器）。</summary>
+    public static TexCore_StepObj self { get; private set; }
+
     public TextMeshProUGUI log;
     public List<NodeObjs> interacterObjs;
 
     public TexCore_InteracterBase activeInteracter;
+
+    private void Awake()
+    {
+        self = this;
+    }
 
     public void OnEnable()
     {
@@ -81,6 +90,11 @@ public class TexCore_StepObj : MonoBehaviour
     }
     void OnDestroy()
     {
+        if (self == this)
+        {
+            self = null;
+        }
+
         TexCore_EventCenter.RemoveAllListener();
     }
     public void MessageState(int _node, int _topic, int _step)
@@ -148,6 +162,56 @@ public class TexCore_StepObj : MonoBehaviour
 
 
                     }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Client 侧网络追平：Host 已经走过的步骤在本机标记为“用户已完成”。
+    /// 框架的 MessageState 会把当前步骤之前的报告器置成“未完成”，导致前置条件
+    /// （WasCompletedByUser）永远不满足，客户端只能看到锁死的后续步骤。
+    /// </summary>
+    public void ApplyNetworkStepProgress(int nodeIndex, int topicIndex, int currentStep)
+    {
+        if (interacterObjs == null || nodeIndex < 0 || nodeIndex >= interacterObjs.Count)
+        {
+            return;
+        }
+
+        NodeObjs node = interacterObjs[nodeIndex];
+        if (node == null || node.nodeObjs == null ||
+            topicIndex < 0 || topicIndex >= node.nodeObjs.Count)
+        {
+            return;
+        }
+
+        TopicObjs topic = node.nodeObjs[topicIndex];
+        if (topic == null || topic.topicObjs == null)
+        {
+            return;
+        }
+
+        int limit = Mathf.Min(currentStep, topic.topicObjs.Count);
+        for (int s = 0; s < limit; s++)
+        {
+            StepObjs step = topic.topicObjs[s];
+            if (step == null)
+            {
+                continue;
+            }
+
+            foreach (TexCore_InteracterBase item in step.StepScripts)
+            {
+                if (item == null)
+                {
+                    continue;
+                }
+
+                IBpfNetworkStepReporter reporter = item as IBpfNetworkStepReporter;
+                if (reporter != null)
+                {
+                    reporter.MarkCompletedByNetwork();
                 }
             }
         }

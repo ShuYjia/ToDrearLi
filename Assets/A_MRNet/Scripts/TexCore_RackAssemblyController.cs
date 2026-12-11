@@ -573,6 +573,9 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         item.Initialize(this, activeStepIndex, itemKey, tool);
         AddNameLabel(spawned, itemKey);
         spawnedObjects.Add(spawned);
+
+        // 运行期生成物不在场景加载扫描范围内，这里补挂联机抓取组件。
+        Bpf.Networking.BpfInteractiveRegistry.EnsureRuntimeRegistration(spawned);
     }
 
     /// <summary>
@@ -1535,6 +1538,9 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         }
         item.Initialize(this, activeStepIndex, string.Empty, false);
         SetAssemblyCollidersEnabled(true);
+
+        // 完成后整架可拖动：同样要进入联机抓取注册表。
+        Bpf.Networking.BpfInteractiveRegistry.EnsureRuntimeRegistration(completeAssembly.gameObject);
     }
 
     private void SetAssemblyManipulationEnabled(bool value)

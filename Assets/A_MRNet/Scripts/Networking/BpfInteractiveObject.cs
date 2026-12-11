@@ -27,8 +27,9 @@ namespace Bpf.Networking
     /// <see cref="BeginLocalGrab"/> / <see cref="EndLocalRelease"/>。
     ///
     /// 已知限制（与旧框架一致，阶段 5 双机复测后处理）：
-    ///   - Client 抓取被 Host 拒绝时，本机 MRTK 已经抓起物体，只能就地
-    ///     停放并停止流式发送，不做强制回弹；
+    ///   - Client 抓取被 Host 拒绝时，本机 MRTK 已经抓起物体：现在会先取消本地
+    ///     选择（XRInteractionManager.CancelInteractableSelection）再回到抓取前位姿，
+    ///     不再停在半空与 Host 状态分裂；
     ///   - 未校准（非 Playing）阶段拒绝抓取，语义与业务点击相同。
     /// </summary>
     [DisallowMultipleComponent]
@@ -48,6 +49,11 @@ namespace Bpf.Networking
 
         // 本地是否为当前拥有者（Host 仲裁通过后才置位）
         private bool localHeld;
+
+        // 抓取前位姿：Host 拒绝时用来回弹
+        private bool grabPoseCaptured;
+        private Vector3 grabStartPosition;
+        private Quaternion grabStartRotation;
 
         // 拥有者发送节流
         private float sendInterval;
@@ -172,6 +178,11 @@ namespace Bpf.Networking
                     "会话阶段为 " + boot.SessionPhase + "，抓取暂不可用（需先完成校准）");
                 return false;
             }
+
+            // 记录抓取前位姿：Client 被 Host 拒绝时用它回弹。
+            grabStartPosition = transform.position;
+            grabStartRotation = transform.rotation;
+            grabPoseCaptured = true;
 
             if (manager.IsHost)
             {
@@ -522,10 +533,51 @@ namespace Bpf.Networking
 
             ApplyManipulatorOwnership();
 
+            if (granted)
+            {
+                // 仲裁通过：抓取前位姿不再需要，避免之后误回弹。
+                grabPoseCaptured = false;
+            }
+
             if (!granted)
             {
                 BpfNetLog.Warning(LogTag, "result_denied", "抓取请求被 Host 拒绝：" + id);
+                RestoreLocalGrab();
             }
+        }
+
+        /// <summary>
+        /// Host 拒绝抓取时的本地回弹：先取消本机已成立的选择，再回到抓取前位姿。
+        /// MRTK 的 ObjectManipulator 没有 ForceEnd 接口，禁用组件会顺带取消选择，
+        /// 但会与 BpfInteractiveObject 的启用状态打架，因此走 XRI 的取消接口。
+        /// </summary>
+        private void RestoreLocalGrab()
+        {
+            if (manipulator != null && manipulator.isSelected)
+            {
+                XRInteractionManager manager = manipulator.interactionManager;
+                if (manager != null)
+                {
+                    manager.CancelInteractableSelection(manipulator);
+                }
+            }
+
+            if (grabPoseCaptured)
+            {
+                transform.SetPositionAndRotation(grabStartPosition, grabStartRotation);
+                grabPoseCaptured = false;
+            }
+
+            Rigidbody body = GetComponent<Rigidbody>();
+            if (body != null)
+            {
+                body.velocity = Vector3.zero;
+                body.angularVelocity = Vector3.zero;
+            }
+
+            localHeld = false;
+            ClearInterpolationBuffer();
+            ApplyManipulatorOwnership();
         }
 
         /// <summary>

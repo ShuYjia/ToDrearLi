@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Bpf.Networking;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
 using UnityEngine.Events;
@@ -12,7 +13,7 @@ using UnityEngine.UI;
 /// </summary>
 [DisallowMultipleComponent]
 public sealed class TexCore_PassiveUIEventStep : TexCore_InteracterBase,
-    ITexCoreUserCompletionStatus
+    ITexCoreUserCompletionStatus, IBpfNetworkStepReporter
 {
     [SerializeField] private GameObject interactionSource;
     [SerializeField] private List<GameObject> orderedSources = new List<GameObject>();
@@ -250,6 +251,15 @@ public sealed class TexCore_PassiveUIEventStep : TexCore_InteracterBase,
             return;
         }
 
+        bool isLastCheckpoint = checkpointIndex == orderedSources.Count - 1;
+        if (isLastCheckpoint &&
+            BpfStepAuthority.BeginUserCompletion(gameObject, "ui_sequence") != BpfStepVerdict.Local)
+        {
+            // 联机 Client：整组检查点已完成，但完成状态由 Host 产生，
+            // 本地不推进计数，等镜像追平后再对齐。
+            return;
+        }
+
         completedCheckpointCount++;
         if (completedCheckpointCount < orderedSources.Count)
         {
@@ -260,5 +270,27 @@ public sealed class TexCore_PassiveUIEventStep : TexCore_InteracterBase,
         userCompleted = true;
         stepActive = false;
         TexCore_BusinessManager.OnClick(gameObject);
+    }
+
+    public void ApplyRemoteCompletion(ulong senderClientId)
+    {
+        if (completed)
+        {
+            return;
+        }
+
+        completedCheckpointCount = orderedSources.Count;
+        completed = true;
+        userCompleted = true;
+        stepActive = false;
+    }
+
+    public void MarkCompletedByNetwork()
+    {
+        userCompleted = true;
+        if (state != FinishState.已完成)
+        {
+            SetState(FinishState.已完成);
+        }
     }
 }

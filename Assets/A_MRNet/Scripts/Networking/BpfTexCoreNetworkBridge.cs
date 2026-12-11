@@ -15,9 +15,9 @@ namespace Bpf.Networking
     /// 行为与改造前逐字节一致。
     ///
     /// 联机且已进入协作阶段（Playing）时：
-    ///   Client → 发 InteractionRequest，本地不执行（返回 true 拦住）；
-    ///   Host   → 收到请求，做占用仲裁后放行，让原逻辑在本地跑（返回 false），
-    ///             再把执行后的面板状态以 0.5s 镜像广播给全员。
+    ///   Client → 发 InteractionRequest（带节点/题目/步骤/层级路径），本地不执行；
+    ///   Host   → 收到请求，按 senderClientId 仲裁，定位请求方当前题目内的目标，
+    ///             补上该端的步骤完成状态，执行原业务逻辑，再镜像面板状态。
     /// 未校准/未完成（非 Playing）→ 直接拦住并提示，业务操作不生效。
     ///
     /// 分数只由 Host 计算：Client 从不执行业务分发，只接收镜像后的状态。
@@ -30,12 +30,15 @@ namespace Bpf.Networking
         [Tooltip("面板状态镜像间隔（秒）。")]
         [SerializeField] private float mirrorInterval = 0.5f;
 
+        [Tooltip("晚加入补齐的重试间隔（秒）。")]
+        [SerializeField] private float snapshotRetryInterval = 2f;
+
         public static BpfTexCoreNetworkBridge Instance { get; private set; }
 
         /// <summary>诊断用：Host 放行执行（含代客户端执行）的业务点击次数。</summary>
         public static int ClickExecuted { get; private set; }
 
-        /// <summary>诊断用：被拦截器拒绝的点击次数（占用冲突 / 阶段不符）。</summary>
+        /// <summary>诊断用：被拦截器拒绝的点击次数（占用冲突 / 阶段不符 / 题目不匹配）。</summary>
         public static int ClickRejected { get; private set; }
 
         /// <summary>
@@ -52,6 +55,15 @@ namespace Bpf.Networking
         // Client 侧：收到的最新面板状态（等本地面板就绪后套用）
         private bool hasRemoteTopicState;
         private BpfTopicStatePayload remoteTopicState;
+
+        // Client 侧：晚加入补齐请求
+        private bool snapshotRequested;
+        private float nextSnapshotRequestTime;
+        private int snapshotRequestCount;
+
+        // Client 侧：切题节流（避免题目加载失败时每帧重试）
+        private string lastSwitchTarget;
+        private float lastSwitchTime;
 
         private void Awake()
         {
@@ -79,6 +91,7 @@ namespace Bpf.Networking
             BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
             if (boot == null || boot.NetworkManager == null || !boot.NetworkManager.IsListening)
             {
+                ResetSessionState();
                 return;
             }
 
@@ -88,8 +101,26 @@ namespace Bpf.Networking
             }
             else
             {
+                RequestLateJoinSnapshot(boot);
                 ApplyRemoteTopicState();
             }
+        }
+
+        /// <summary>会话结束后复位镜像/快照状态，避免下次建房沿用上一局的旧值。</summary>
+        private void ResetSessionState()
+        {
+            if (!hasRemoteTopicState && lastMirroredEpoch < 0 && !snapshotRequested
+                && snapshotRequestCount == 0 && lastStepRequestTimes.Count == 0)
+            {
+                return;
+            }
+
+            hasRemoteTopicState = false;
+            lastMirroredEpoch = -1;
+            snapshotRequested = false;
+            snapshotRequestCount = 0;
+            lastSwitchTarget = null;
+            lastStepRequestTimes.Clear();
         }
 
         // ------------------------------------------------------------ 点击
@@ -157,14 +188,14 @@ namespace Bpf.Networking
             }
 
             // Client：只发请求，本地不执行
-            SendInteractionRequest(id);
+            SendInteractionRequest(interactionObj, id, "click");
 
             // 本机点击反馈：请求已上报，原逻辑不在本机跑，补一次本地交互音
             PlayLocalClickFeedback();
             return true;
         }
 
-        private void SendInteractionRequest(BpfObjectId id)
+        private void SendInteractionRequest(GameObject target, BpfObjectId id, string reason)
         {
             NetworkManager manager = BpfNetworkBootstrap.Instance.NetworkManager;
             CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
@@ -173,15 +204,11 @@ namespace Bpf.Networking
                 return;
             }
 
-            BpfInteractionRequestPayload payload = new BpfInteractionRequestPayload
-            {
-                clientId = manager.LocalClientId,
-                id = id,
-            };
+            BpfInteractionRequestPayload payload = BuildRequestPayload(manager, target, id, reason);
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
+                using (FastBufferWriter writer = new FastBufferWriter(1024, Allocator.Temp))
                 {
                     writer.WriteNetworkSerializable(payload);
                     // 请求只到 Host（NGO 客户端不能群发），见 BpfNetSend。
@@ -196,6 +223,74 @@ namespace Bpf.Networking
         }
 
         /// <summary>
+        /// 步骤脚本在本地完成之前调用：把「这一步完成了」的请求交给 Host。
+        /// 本地状态由调用方保持不动，等 Host 执行后的面板状态镜像追平。
+        /// </summary>
+        public static void SendStepCompletionRequest(GameObject reporter, string reason)
+        {
+            if (Instance == null)
+            {
+                return;
+            }
+
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : null;
+            if (manager == null || !manager.IsListening)
+            {
+                return;
+            }
+
+            if (reporter == null)
+            {
+                return;
+            }
+
+            // 客户端在等镜像期间仍可重复触发同一报告器（步骤还是 active），
+            // 这里按对象做 0.6s 节流，避免 Host 把同一步骤执行多次。
+            if (!Instance.ConsumeStepRequestSlot(reporter))
+            {
+                return;
+            }
+
+            BpfObjectId id = new BpfObjectId(
+                reporter.scene.name, reporter.name);
+            Instance.SendInteractionRequest(reporter, id, reason ?? "step");
+            PlayLocalClickFeedback();
+        }
+
+        private readonly Dictionary<int, float> lastStepRequestTimes = new Dictionary<int, float>();
+
+        private bool ConsumeStepRequestSlot(GameObject reporter)
+        {
+            int key = reporter.GetInstanceID();
+            float last;
+            if (lastStepRequestTimes.TryGetValue(key, out last)
+                && Time.time - last < 0.6f)
+            {
+                return false;
+            }
+
+            lastStepRequestTimes[key] = Time.time;
+            return true;
+        }
+
+        private static BpfInteractionRequestPayload BuildRequestPayload(
+            NetworkManager manager, GameObject target, BpfObjectId id, string reason)
+        {
+            return new BpfInteractionRequestPayload
+            {
+                clientId = manager.LocalClientId,
+                id = id,
+                nodeName = new FixedString64Bytes(BpfStepAuthority.ActiveNodeName()),
+                topicName = new FixedString64Bytes(BpfStepAuthority.ActiveTopicName()),
+                stepIndex = BpfStepAuthority.ActiveStepIndex(),
+                targetPath = new FixedString512Bytes(
+                    BpfStepAuthority.BuildPath(target != null ? target.transform : null)),
+            };
+        }
+
+        /// <summary>
         /// Client 点击被网络层接管时补一次本地交互音。
         /// 原逻辑不在本机执行，点击音也不会响——不补的话用户"点了没反应"。
         /// 走 TexCore 事件中心，单机/联机行为都不变。
@@ -207,7 +302,10 @@ namespace Bpf.Networking
 
         // ------------------------------------------------------------ 消息
 
-        /// <summary>Host 收到某端的点击请求：执行原逻辑并把结果镜像出去。</summary>
+        /// <summary>
+        /// Host 收到某端的点击/步骤完成请求：定位目标、补步骤状态、执行原逻辑，
+        /// 再把结果镜像出去。请求来源一律取 NGO 的 senderClientId。
+        /// </summary>
         public static void HandleInteractionRequest(ulong senderClientId, FastBufferReader reader)
         {
             reader.ReadNetworkSerializable(out BpfInteractionRequestPayload payload);
@@ -223,8 +321,30 @@ namespace Bpf.Networking
             if (boot.SessionPhase != BpfSessionPhase.Playing)
             {
                 BpfNetLog.Warning(LogTag, "request_blocked",
-                    "会话阶段为 " + boot.SessionPhase + "，拒绝 clientId=" + payload.clientId
+                    "会话阶段为 " + boot.SessionPhase + "，拒绝 clientId=" + senderClientId
                     + " 的请求：" + payload.id);
+                return;
+            }
+
+            if (payload.clientId != senderClientId)
+            {
+                BpfNetLog.Warning(LogTag, "request_identity_mismatch",
+                    "载荷自报 clientId=" + payload.clientId + "，实际发送者=" + senderClientId
+                    + "；以实际发送者为准");
+            }
+
+            // 题目身份校验：请求必须来自当前活动题目，旧题目的延迟包直接丢弃。
+            PanelTopicBase activePanel = BpfStepAuthority.ResolveActiveTopicPanel();
+            string activeTopic = activePanel != null && activePanel.datas != null
+                ? activePanel.datas.name
+                : string.Empty;
+            string requestTopic = payload.topicName.ToString();
+            if (!string.IsNullOrEmpty(requestTopic) && !string.IsNullOrEmpty(activeTopic)
+                && requestTopic != activeTopic)
+            {
+                BpfNetLog.Warning(LogTag, "request_stale_topic",
+                    "拒绝来自旧题目的请求：请求题目=" + requestTopic + " 当前题目=" + activeTopic);
+                ClickRejected++;
                 return;
             }
 
@@ -233,22 +353,28 @@ namespace Bpf.Networking
                 && existing.used)
             {
                 BpfNetLog.Warning(LogTag, "request_rejected",
-                    "对象已占用，拒绝 clientId=" + payload.clientId + " 的点击：" + payload.id);
+                    "对象已占用，拒绝 clientId=" + senderClientId + " 的点击：" + payload.id);
                 return;
             }
 
-            // Host 代为执行：直接调用原来的业务入口。
-            // 占用表里 owner 是请求方客户端，必须抑制拦截器的重入仲裁，
-            // 否则 Host 本机这次调用会被自己拒掉，业务分发根本不执行。
-            GameObject target = FindObjectByName(payload.id.objectName.ToString());
+            GameObject target = ResolveTarget(payload, activePanel);
             if (target == null)
             {
                 BpfNetLog.Warning(LogTag, "target_missing",
-                    "Host 找不到点击目标：" + payload.id);
+                    "Host 找不到点击目标：" + payload.id
+                    + "（path=" + payload.targetPath + "）");
                 return;
             }
 
-            BpfObjectStateRegistry.Set(payload.id, true, payload.clientId, existing.value + 1);
+            BpfObjectStateRegistry.Set(payload.id, true, senderClientId, existing.value + 1);
+
+            // 先把「该端完成了这一步」补到 Host 本机的同一份报告器上，
+            // 否则 Host 的步骤状态与 Client 的操作结果会分叉。
+            IBpfNetworkStepReporter reporter = target.GetComponent<IBpfNetworkStepReporter>();
+            if (reporter != null)
+            {
+                reporter.ApplyRemoteCompletion(senderClientId);
+            }
 
             bool previousExecuting = executingForClient;
             executingForClient = true;
@@ -266,13 +392,71 @@ namespace Bpf.Networking
             }
 
             BpfNetLog.Info(LogTag, "request_executed",
-                "Host 代 clientId=" + payload.clientId + " 执行：" + payload.id);
+                "Host 代 clientId=" + senderClientId + " 执行：" + payload.id);
 
             // 立刻镜像一次，避免等下一个 0.5s 周期
             if (Instance != null)
             {
                 Instance.MirrorTopicStateToClients();
             }
+        }
+
+        /// <summary>
+        /// Host 侧目标定位，按可靠性从高到低：
+        ///   1. 活动题目子树内按 层级路径 → 名字 查（03 里同名对象分布在不同题目实例）；
+        ///   2. 全局层级路径；
+        ///   3. 全局按名字（章节栏等题目外的 UI，保留改造前行为）。
+        /// </summary>
+        private static GameObject ResolveTarget(
+            BpfInteractionRequestPayload payload, PanelTopicBase activePanel)
+        {
+            string name = payload.id.objectName.ToString();
+            string path = payload.targetPath.ToString();
+
+            GameObject scoped = FindInPanelSubtree(activePanel, name, path);
+            if (scoped != null)
+            {
+                return scoped;
+            }
+
+            GameObject byPath = BpfStepAuthority.ResolveByPath(path);
+            if (byPath != null && byPath.activeInHierarchy)
+            {
+                return byPath;
+            }
+
+            return FindObjectByName(name);
+        }
+
+        private static GameObject FindInPanelSubtree(
+            PanelTopicBase panel, string name, string path)
+        {
+            if (panel == null || string.IsNullOrEmpty(name))
+            {
+                return null;
+            }
+
+            Transform[] all = panel.GetComponentsInChildren<Transform>(true);
+            GameObject byName = null;
+            foreach (Transform candidate in all)
+            {
+                if (candidate.name != name)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(path) && BpfStepAuthority.BuildPath(candidate) == path)
+                {
+                    return candidate.gameObject;
+                }
+
+                if (byName == null)
+                {
+                    byName = candidate.gameObject;
+                }
+            }
+
+            return byName;
         }
 
         /// <summary>Client 收到面板状态镜像。</summary>
@@ -305,15 +489,21 @@ namespace Bpf.Networking
             }
 
             nextMirrorTime = Time.time + mirrorInterval;
+            SendTopicStateToAll();
+        }
 
-            NetworkManager manager = BpfNetworkBootstrap.Instance.NetworkManager;
+        private void SendTopicStateToAll()
+        {
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : null;
             CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
             if (messaging == null)
             {
                 return;
             }
 
-            PanelTopicBase panel = ResolveActiveTopicPanel();
+            PanelTopicBase panel = BpfStepAuthority.ResolveActiveTopicPanel();
 
             BpfTopicStatePayload payload = new BpfTopicStatePayload
             {
@@ -327,11 +517,17 @@ namespace Bpf.Networking
                 topicName = new FixedString64Bytes(panel != null && panel.datas != null
                     ? panel.datas.name ?? string.Empty
                     : string.Empty),
+                nodeName = new FixedString64Bytes(panel != null && panel.controlPlane != null
+                    && panel.controlPlane.datas != null
+                    ? panel.controlPlane.datas.name ?? string.Empty
+                    : string.Empty),
+                selection = new FixedString512Bytes(
+                    panel != null ? panel.BuildSelectionState() : string.Empty),
             };
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
+                using (FastBufferWriter writer = new FastBufferWriter(1024, Allocator.Temp))
                 {
                     writer.WriteNetworkSerializable(payload);
                     messaging.SendNamedMessageToAll(
@@ -352,30 +548,173 @@ namespace Bpf.Networking
                 return;
             }
 
-            PanelTopicBase panel = ResolveActiveTopicPanel();
-            if (panel == null)
+            string remoteTopic = remoteTopicState.topicName.ToString();
+            PanelTopicBase panel = BpfStepAuthority.ResolveActiveTopicPanel();
+
+            bool topicMismatch = panel != null && panel.datas != null
+                && !string.IsNullOrEmpty(remoteTopic) && panel.datas.name != remoteTopic;
+
+            // 晚加入/落后：镜像指向的题目与本地活动题目不同，先切题。
+            // 切不过去时必须原样返回，不能把别的题目的状态套到当前面板上。
+            if (panel == null || topicMismatch)
             {
-                return; // 面板还没就绪，下一帧再试
+                TrySwitchTopic(remoteTopicState.nodeName.ToString(), remoteTopic);
+                return;
             }
 
-            if (panel.stepIndex == remoteTopicState.stepIndex
-                && panel.haveScore == remoteTopicState.haveScore
-                && panel.isSubmit == remoteTopicState.isSubmit)
+            panel.ApplyNetworkState(
+                remoteTopicState.stepIndex,
+                remoteTopicState.haveScore,
+                remoteTopicState.errorNum,
+                remoteTopicState.isSubmit,
+                remoteTopicState.selection.ToString());
+        }
+
+        /// <summary>
+        /// Client 侧按 Host 的节点/题目名切换本地题目。带节流：同一目标 1 秒内只试一次，
+        /// 避免题目加载失败时每帧重建。
+        /// </summary>
+        private bool TrySwitchTopic(string nodeName, string topicName)
+        {
+            if (string.IsNullOrEmpty(topicName))
             {
-                return; // 已一致
+                return false;
             }
 
-            panel.stepIndex = remoteTopicState.stepIndex;
-            panel.haveScore = remoteTopicState.haveScore;
-            panel.errorNum = remoteTopicState.errorNum;
-            panel.isSubmit = remoteTopicState.isSubmit;
+            string key = nodeName + "/" + topicName;
+            if (key == lastSwitchTarget && Time.time - lastSwitchTime < 1f)
+            {
+                return false;
+            }
 
-            BpfNetLog.Info(LogTag, "state_applied",
-                "已同步题目状态：step=" + panel.stepIndex + " score=" + panel.haveScore
-                + " submit=" + panel.isSubmit + "（epoch=" + remoteTopicState.epoch + "）");
+            NodePanelBase[] nodes = FindObjectsOfType<NodePanelBase>(true);
+            foreach (NodePanelBase node in nodes)
+            {
+                if (node == null || node.datas == null || node.datas.name != nodeName)
+                {
+                    continue;
+                }
+
+                if (!node.isActiveAndEnabled)
+                {
+                    // 非活动节点上切题会加载到隐藏面板，跳过。
+                    continue;
+                }
+
+                if (node.activeChild != null && node.activeChild.datas != null
+                    && node.activeChild.datas.name == topicName)
+                {
+                    return false; // 已经在目标题目上
+                }
+
+                lastSwitchTarget = key;
+                lastSwitchTime = Time.time;
+                try
+                {
+                    node.LoadChild(topicName);
+                    BpfNetLog.Info(LogTag, "topic_switched",
+                        "按 Host 状态切换题目：" + nodeName + "/" + topicName);
+                }
+                catch (System.Exception e)
+                {
+                    BpfNetLog.Warning(LogTag, "topic_switch_failed",
+                        "切换到 " + key + " 失败：" + e.Message);
+                }
+
+                return true;
+            }
+
+            return false;
         }
 
         // ------------------------------------------------------------ 晚加入
+
+        /// <summary>
+        /// Client 侧：进入协作阶段后请求一次完整快照。收到题目状态后停止重试，
+        /// 最多重试 5 次，避免 Host 侧没有活动面板时无限打点。
+        /// </summary>
+        private void RequestLateJoinSnapshot(BpfNetworkBootstrap boot)
+        {
+            if (snapshotRequested || hasRemoteTopicState)
+            {
+                return;
+            }
+
+            if (boot.SessionPhase != BpfSessionPhase.Playing)
+            {
+                return;
+            }
+
+            if (Time.time < nextSnapshotRequestTime)
+            {
+                return;
+            }
+
+            nextSnapshotRequestTime = Time.time + snapshotRetryInterval;
+            if (snapshotRequestCount >= 5)
+            {
+                snapshotRequested = true;
+                return;
+            }
+
+            snapshotRequestCount++;
+
+            NetworkManager manager = boot.NetworkManager;
+            CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
+            if (messaging == null)
+            {
+                return;
+            }
+
+            try
+            {
+                using (FastBufferWriter writer = new FastBufferWriter(16, Allocator.Temp))
+                {
+                    writer.WriteValueSafe(manager.LocalClientId);
+                    BpfNetSend.ToHostOrAll(
+                        manager, BpfNetMessage.SessionSnapshotRequest, writer,
+                        NetworkDelivery.Reliable);
+                }
+
+                BpfNetLog.Info(LogTag, "snapshot_requested",
+                    "已请求会话快照（第 " + snapshotRequestCount + " 次）");
+            }
+            catch (System.Exception e)
+            {
+                BpfNetLog.Warning(LogTag, "snapshot_request_failed", e.Message);
+            }
+        }
+
+        /// <summary>Host 收到晚加入快照请求：补对象表、抓取物状态，并立刻广播一次题目状态。</summary>
+        public static void HandleSnapshotRequest(ulong senderClientId, FastBufferReader reader)
+        {
+            reader.ReadValueSafe(out ulong reportedClientId);
+
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : null;
+            if (manager == null || !manager.IsServer)
+            {
+                return;
+            }
+
+            if (reportedClientId != senderClientId)
+            {
+                BpfNetLog.Warning(LogTag, "snapshot_identity_mismatch",
+                    "快照请求自报 clientId=" + reportedClientId + "，实际发送者=" + senderClientId);
+            }
+
+            if (Instance != null)
+            {
+                Instance.SendSnapshotTo(senderClientId);
+                Instance.SendTopicStateToAll();
+            }
+
+            BpfInteractiveRegistry.SendSnapshotTo(senderClientId);
+
+            BpfNetLog.Info(LogTag, "snapshot_served",
+                "已响应用户端 clientId=" + senderClientId + " 的快照请求");
+        }
 
         /// <summary>Host 在有新客户端加入时调用：把对象占用表补给它。</summary>
         public void SendSnapshotTo(ulong clientId)
@@ -432,17 +771,6 @@ namespace Bpf.Networking
         }
 
         // ------------------------------------------------------------ 工具
-
-        private static PanelTopicBase ResolveActiveTopicPanel()
-        {
-            TexCore_PlaneManager manager = TexCore_PlaneManager.self;
-            if (manager == null || manager.activePlane == null)
-            {
-                return null;
-            }
-
-            return manager.activePlane as PanelTopicBase;
-        }
 
         private static GameObject FindObjectByName(string name)
         {

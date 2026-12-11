@@ -161,22 +161,49 @@ namespace Bpf.Networking
 
     /// <summary>
     /// 交互请求（Client → Host）：Client 只发请求，是否执行由 Host 裁决。
+    ///
+    /// 协议 v2 起补充题目上下文：Host 不再信任 clientId，也不再用全局同名查找，
+    /// 而是按 nodeName + topicName + stepIndex 定位「请求方当前所在的题目」，
+    /// 再在该题目子树内按 targetName / targetPath 找目标对象。
     /// </summary>
     public struct BpfInteractionRequestPayload : INetworkSerializable
     {
+        /// <summary>仅用于日志；权威来源是 NGO 提供的 senderClientId。</summary>
         public ulong clientId;
         public BpfObjectId id;
+
+        /// <summary>请求方当前节点名（NodePanelBase.datas.name）。</summary>
+        public FixedString64Bytes nodeName;
+
+        /// <summary>请求方当前题目名（PanelTopicBase.datas.name）。</summary>
+        public FixedString64Bytes topicName;
+
+        /// <summary>请求方发起时的步骤序号，用于拒绝旧题目的延迟请求。</summary>
+        public int stepIndex;
+
+        /// <summary>
+        /// 目标的层级路径（从场景根逐段拼接）。仅作为同名冲突时的消歧依据，
+        /// 解析失败时回退到「活动题目子树内按名字查找」。
+        /// </summary>
+        public FixedString512Bytes targetPath;
 
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref clientId);
             serializer.SerializeValue(ref id);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref topicName);
+            serializer.SerializeValue(ref stepIndex);
+            serializer.SerializeValue(ref targetPath);
         }
     }
 
     /// <summary>
     /// 题目面板状态镜像（Host → 全员，0.5s 一次）：stepIndex / haveScore /
-    /// errorNum / isSubmit + 当前题目名。epoch 用于丢弃乱序的旧包。
+    /// errorNum / isSubmit + 节点名、题目名 + 已选答案。epoch 用于丢弃乱序的旧包。
+    ///
+    /// 协议 v2 起补充 nodeName 与 selection：晚加入的 Client 能据此切到正确题目，
+    /// 选择题也能据此恢复选项选中视觉，而不是只同步几个数字字段。
     /// </summary>
     public struct BpfTopicStatePayload : INetworkSerializable
     {
@@ -186,6 +213,10 @@ namespace Bpf.Networking
         public int errorNum;
         public bool isSubmit;
         public FixedString64Bytes topicName;
+        public FixedString64Bytes nodeName;
+
+        /// <summary>已选答案 / 已完成步骤，用 '|' 连接。空串表示没有选择。</summary>
+        public FixedString512Bytes selection;
 
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
@@ -195,6 +226,8 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref errorNum);
             serializer.SerializeValue(ref isSubmit);
             serializer.SerializeValue(ref topicName);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref selection);
         }
     }
 
