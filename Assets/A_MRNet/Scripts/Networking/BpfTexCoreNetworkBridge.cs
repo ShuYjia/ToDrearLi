@@ -165,8 +165,10 @@ namespace Bpf.Networking
                 return true;
             }
 
-            BpfObjectId id = new BpfObjectId(
-                sceneName ?? SceneManager.GetActiveScene().name, interactionObj.name);
+            // 统一走 ID 工厂：同名可抓取物会带上层级路径，否则 03 里多个同名物体
+            // 会共用一条占用记录（Host 侧表现为“已被占用”，抓取/点击互相顶掉）。
+            BpfObjectId id = BpfObjectIds.For(
+                interactionObj, sceneName ?? SceneManager.GetActiveScene().name);
 
             if (manager.IsHost)
             {
@@ -253,8 +255,7 @@ namespace Bpf.Networking
                 return;
             }
 
-            BpfObjectId id = new BpfObjectId(
-                reporter.scene.name, reporter.name);
+            BpfObjectId id = BpfObjectIds.For(reporter);
             Instance.SendInteractionRequest(reporter, id, reason ?? "step");
             PlayLocalClickFeedback();
         }
@@ -412,6 +413,11 @@ namespace Bpf.Networking
         {
             string name = payload.id.objectName.ToString();
             string path = payload.targetPath.ToString();
+            if (string.IsNullOrEmpty(path))
+            {
+                // 非点击入口（步骤完成请求）可能只带身份里的层级路径。
+                path = payload.id.path.ToString();
+            }
 
             GameObject scoped = FindInPanelSubtree(activePanel, name, path);
             if (scoped != null)

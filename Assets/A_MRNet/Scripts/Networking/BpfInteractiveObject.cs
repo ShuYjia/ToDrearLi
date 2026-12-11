@@ -86,7 +86,8 @@ namespace Bpf.Networking
         private void Awake()
         {
             manipulator = GetComponent<ObjectManipulator>();
-            id = new BpfObjectId(gameObject.scene.name, gameObject.name);
+            // 统一走 ID 工厂：同名可抓取物由场景表补上层级路径，其余仍是 scene+name。
+            id = BpfObjectIds.For(transform);
         }
 
         private void OnEnable()

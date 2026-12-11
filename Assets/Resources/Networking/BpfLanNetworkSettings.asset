@@ -16,7 +16,7 @@ MonoBehaviour:
   businessSceneName: 03SingleplayerScene
   gameplayPort: 7777
   discoveryPort: 47777
-  protocolVersion: 2
+  protocolVersion: 3
   appVersion: 1.0.0
   contentVersion: 1.0.0
   poseSyncHz: 25

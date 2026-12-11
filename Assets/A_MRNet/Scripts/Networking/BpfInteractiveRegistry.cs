@@ -100,8 +100,12 @@ namespace Bpf.Networking
         }
 
         /// <summary>
-        /// 扫描当前场景：给带 ObjectManipulator 且没有 BpfInteractiveObject
-        /// 的物体自动挂载。包含未激活物体（业务脚本可能稍后激活）。
+        /// 扫描当前场景：先按名字分组算出每个可抓取物的稳定 ID 表，再给带
+        /// ObjectManipulator 且没有 BpfInteractiveObject 的物体自动挂载。
+        /// 包含未激活物体（业务脚本可能稍后激活）。
+        ///
+        /// ID 表必须在挂载组件之前建好：BpfInteractiveObject.Awake 会直接取表里的
+        /// 结果，挂载之后再建表的话，同名对象会先按名字注册、之后表又变了，两端就不一致。
         /// </summary>
         public static void ScanActiveScene()
         {
@@ -111,8 +115,22 @@ namespace Bpf.Networking
             }
 
             ObjectManipulator[] manipulators = Object.FindObjectsOfType<ObjectManipulator>(true);
-            int attached = 0;
+            List<Transform> targets = new List<Transform>(manipulators != null ? manipulators.Length : 0);
+            if (manipulators != null)
+            {
+                foreach (ObjectManipulator manipulator in manipulators)
+                {
+                    if (manipulator != null)
+                    {
+                        // 表要包含所有可抓取物（含已挂过组件的），否则名字分组会漏。
+                        targets.Add(manipulator.transform);
+                    }
+                }
+            }
 
+            BpfObjectIds.BuildSceneMap(targets);
+
+            int attached = 0;
             foreach (ObjectManipulator manipulator in manipulators)
             {
                 if (manipulator == null)
@@ -133,7 +151,8 @@ namespace Bpf.Networking
             if (attached > 0)
             {
                 BpfNetLog.Info(LogTag, "scene_scanned",
-                    "已为 " + attached + " 个抓取物自动挂载联机组件（共注册 " + Count + " 个）");
+                    "已为 " + attached + " 个抓取物自动挂载联机组件（共注册 " + Count
+                    + " 个，ID 表版本 " + BpfObjectIds.SceneMapVersion + "）");
             }
         }
 
