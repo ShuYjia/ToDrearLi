@@ -65,6 +65,20 @@ namespace Bpf.Networking
                 BpfNetMessage.InteractiveSnapshot, BpfInteractiveRegistry.HandleInteractiveSnapshot);
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.AvEvent, BpfSessionAVSync.HandleAvEvent);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.RackSpawnRequest, BpfRackAssemblyNetwork.HandleSpawnRequest);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.RackSpawn, BpfRackAssemblyNetwork.HandleSpawn);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.RackSnapshot, BpfRackAssemblyNetwork.HandleSnapshot);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.RackSpawnResult, BpfRackAssemblyNetwork.HandleSpawnResult);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.RackDespawn, BpfRackAssemblyNetwork.HandleDespawn);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.RackPlacementRequest, BpfRackAssemblyNetwork.HandlePlacementRequest);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.RackPlacementResult, BpfRackAssemblyNetwork.HandlePlacementResult);
 
             registered = true;
             BpfNetLog.Info(LogTag, "handlers_registered",

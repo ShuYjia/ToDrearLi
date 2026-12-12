@@ -35,6 +35,11 @@ namespace Bpf.Networking
             };
         }
 
+        public static void Remove(BpfObjectId id)
+        {
+            States.Remove(id);
+        }
+
         /// <summary>Host 专用：快照（晚加入的 Client 用它对齐）。</summary>
         public static List<BpfObjectState> Snapshot()
         {

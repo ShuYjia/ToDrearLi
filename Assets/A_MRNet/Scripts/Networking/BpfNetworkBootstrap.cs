@@ -486,6 +486,8 @@ namespace Bpf.Networking
                 }
 
                 // 晚加入：抓取物位姿/占用补齐（场景 Transform 不随 NGO 快照恢复）。
+                // 货架动态副本必须先补，否则交互快照按 id 找不到刚召唤出来的部件。
+                BpfRackAssemblyNetwork.SendSnapshotTo(clientId);
                 BpfInteractiveRegistry.SendSnapshotTo(clientId);
 
                 return;
@@ -535,8 +537,10 @@ namespace Bpf.Networking
 
         private void HandleClientStopped(bool wasHost)
         {
-            // 会话结束：清掉业务对象占用表，避免下次建房时残留旧状态。
+            // 会话结束：清掉业务对象占用表与货架运行时实例，避免下次建房残留旧状态。
+            BpfRackAssemblyNetwork.DestroyAllLocalInstances();
             BpfObjectStateRegistry.Clear();
+            BpfRackAssemblyNetwork.ResetSessionState();
             BpfNetLog.Info(LogTag, "client_stopped", "网络会话已停止（wasHost=" + wasHost + "）");
         }
 
@@ -546,6 +550,13 @@ namespace Bpf.Networking
 
             // 新场景里的抓取物自动挂载联机组件（场景文件零改动）。
             BpfInteractiveRegistry.ScanActiveScene();
+
+            // Client 进入业务场景后补拉一次快照：连接时的快照可能早于场景与题目初始化。
+            if (settings != null && networkManager != null && !networkManager.IsServer
+                && scene.name == settings.businessSceneName)
+            {
+                BpfRackAssemblyNetwork.RequestSnapshotFromHost();
+            }
         }
     }
 }

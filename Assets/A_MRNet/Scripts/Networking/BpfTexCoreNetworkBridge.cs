@@ -102,6 +102,8 @@ namespace Bpf.Networking
             else
             {
                 RequestLateJoinSnapshot(boot);
+                // 货架动态副本可能在步骤就绪前就收到描述，这里做有界重试。
+                BpfRackAssemblyNetwork.Tick();
                 ApplyRemoteTopicState();
             }
         }
@@ -716,6 +718,9 @@ namespace Bpf.Networking
                 Instance.SendTopicStateToAll();
             }
 
+            // 顺序要求：先补货架动态副本（创建并登记实例 ID），再补抓取物位姿/占用，
+            // 否则交互快照会按 id 找不到对象而静默丢弃状态。
+            BpfRackAssemblyNetwork.SendSnapshotTo(senderClientId);
             BpfInteractiveRegistry.SendSnapshotTo(senderClientId);
 
             BpfNetLog.Info(LogTag, "snapshot_served",

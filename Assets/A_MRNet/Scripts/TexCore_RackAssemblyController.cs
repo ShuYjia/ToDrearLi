@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Bpf.Networking;
 using MixedReality.Toolkit.SpatialManipulation;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -93,6 +94,20 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
 
     public int ActiveStepIndex => activeStepIndex;
     public RackAssemblyStepDefinition ActiveStep => IsValidStep(activeStepIndex) ? steps[activeStepIndex] : null;
+    internal bool HasActiveStep => active && ActiveStep != null;
+
+    /// <summary>激活时记录的节点/题目名，用于联机请求的上下文校验（跨节点同名步骤消歧）。</summary>
+    private string networkNodeName = string.Empty;
+    private string networkTopicName = string.Empty;
+
+    internal string NetworkNodeName => networkNodeName;
+    internal string NetworkTopicName => networkTopicName;
+
+    /// <summary>当前存活的动态实例视图（晚加入快照按它遍历）。</summary>
+    internal IReadOnlyList<GameObject> SpawnedObjectsView => spawnedObjects;
+
+    /// <summary>完成后可拖动的整架对象（预置场景对象，实例 ID 为 0）。</summary>
+    internal Transform CompleteAssemblyView => completeAssembly;
 
     private void Awake()
     {
@@ -101,6 +116,7 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         SetAllControlledObjects(false);
         TexCore_BackpackChapterTabs.EnsureInitialized();
         SetAssemblyManipulationEnabled(false);
+        Bpf.Networking.BpfRackAssemblyNetwork.RegisterController(this);
     }
 
     private void OnDisable()
@@ -110,6 +126,7 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
 
     private void OnDestroy()
     {
+        Bpf.Networking.BpfRackAssemblyNetwork.UnregisterController(this);
         ClearDisplayWallTargetGuidance();
         if (displayWallGuidanceMaterial != null)
         {
@@ -245,6 +262,9 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         active = true;
         activeStepIndex = stepIndex;
         activeReporter = reporter;
+        // 记录当前节点/题目：联机请求要按它们校验，避免两个节点的同名步骤互相串。
+        networkNodeName = Bpf.Networking.BpfStepAuthority.ActiveNodeName();
+        networkTopicName = Bpf.Networking.BpfStepAuthority.ActiveTopicName();
         completedTargets.Clear();
         ClearSpawnedObjects();
         ApplyCompletedState(stepIndex);
@@ -268,6 +288,8 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         {
             EnsureMoveInteractable();
         }
+
+        Bpf.Networking.BpfRackAssemblyNetwork.ApplyPendingForStep(this);
     }
 
     public void DeactivateStep()
@@ -275,6 +297,8 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         active = false;
         activeStepIndex = -1;
         activeReporter = null;
+        networkNodeName = string.Empty;
+        networkTopicName = string.Empty;
         completedTargets.Clear();
         ClearSpawnedObjects();
         SetDisplayWallTargetGuidanceVisible(false);
@@ -331,66 +355,268 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
 
     public void SpawnPart(string partKey)
     {
-        SpawnPart(partKey, true);
+        if (Bpf.Networking.BpfRackAssemblyNetwork.TryRequestSpawn(this, partKey, false))
+        {
+            return;
+        }
+
+        SpawnPartLocal(partKey, true);
     }
 
-    private void SpawnPart(string partKey, bool spawnAccompanyingParts)
+    private bool SpawnPartLocal(string partKey, bool spawnAccompanyingParts)
     {
         if (!active || ActiveStep == null ||
             ActiveStep.kind != RackAssemblyStepKind.PlacePart ||
             !StepAcceptsPart(ActiveStep, partKey))
         {
             ShowHint($"当前步骤不需要{partKey}");
-            return;
+            return false;
         }
 
         if (!partTemplates.TryGetValue(partKey, out Transform template) || template == null)
         {
             ShowHint($"未配置{partKey}取件模板");
-            return;
+            return false;
         }
 
         bool isPrimaryPart = partKey == ActiveStep.partKey;
-        SpawnInteractable(
+        GameObject spawned = SpawnInteractable(
             template,
             partKey,
             false,
             isPrimaryPart ? ActiveStep.spawnEulerOffset : Vector3.zero);
+        if (spawned == null)
+        {
+            return false;
+        }
 
         if (!spawnAccompanyingParts || ActiveStep.autoSpawnPartKeys == null)
         {
-            return;
+            return true;
         }
 
         foreach (string accompanyingKey in ActiveStep.autoSpawnPartKeys)
         {
             if (!string.IsNullOrEmpty(accompanyingKey) && accompanyingKey != partKey)
             {
-                SpawnPart(accompanyingKey, false);
+                SpawnPartLocal(accompanyingKey, false);
             }
         }
+
+        return true;
     }
 
     public void SpawnTool(string toolKey)
+    {
+        if (Bpf.Networking.BpfRackAssemblyNetwork.TryRequestSpawn(this, toolKey, true))
+        {
+            return;
+        }
+
+        SpawnToolLocal(toolKey);
+    }
+
+    internal bool SpawnFromNetworkRequest(string itemKey, bool tool)
+    {
+        return tool ? SpawnToolLocal(itemKey) : SpawnPartLocal(itemKey, true);
+    }
+
+    internal bool IsActiveAtStep(int stepIndex)
+    {
+        return active && activeStepIndex == stepIndex && ActiveStep != null;
+    }
+
+    /// <summary>
+    /// 联机上下文匹配：步骤必须相同；节点/题目名在载荷里有值时必须与激活时记录的一致。
+    /// 空串视为通配（旧载荷或未记录名称时保持兼容）。
+    /// </summary>
+    internal bool MatchesNetworkContext(string nodeName, string topicName, int stepIndex)
+    {
+        if (!IsActiveAtStep(stepIndex))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(nodeName) && !string.IsNullOrEmpty(networkNodeName)
+            && nodeName != networkNodeName)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(topicName) && !string.IsNullOrEmpty(networkTopicName)
+            && topicName != networkTopicName)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    internal bool CanSpawnFromNetwork(string itemKey, bool tool)
+    {
+        return active
+            && ActiveStep != null
+            && (tool
+                ? ActiveStep.kind == RackAssemblyStepKind.UseTool
+                : ActiveStep.kind == RackAssemblyStepKind.PlacePart)
+            && StepAcceptsPart(ActiveStep, itemKey)
+            && partTemplates.TryGetValue(itemKey, out Transform template)
+            && template != null;
+    }
+
+    internal bool ApplyNetworkSpawn(BpfRackAssemblyEntityPayload payload, Vector3 localPosition, Quaternion localRotation)
+    {
+        if (!IsActiveAtStep(payload.stepIndex))
+        {
+            return false;
+        }
+
+        string itemKey = payload.itemKey.ToString();
+        if (!CanSpawnFromNetwork(itemKey, payload.tool)
+            || spawnedObjects.Exists(existing =>
+            {
+                TexCore_RackAssemblyInteractable item =
+                    existing != null ? existing.GetComponent<TexCore_RackAssemblyInteractable>() : null;
+                return item != null && item.RuntimeInstanceId == payload.runtimeInstanceId;
+            }))
+        {
+            return false;
+        }
+
+        if (!partTemplates.TryGetValue(itemKey, out Transform template) || template == null)
+        {
+            return false;
+        }
+
+        GameObject replica = SpawnInteractable(
+            template, itemKey, payload.tool, Vector3.zero,
+            payload.runtimeInstanceId, false, localPosition, localRotation);
+        if (replica == null)
+        {
+            return false;
+        }
+
+        // 副本创建后立刻套用描述里的占用状态：晚加入时交互快照可能先到或后到，
+        // 在这里补一次能保证两种顺序下占用都不丢。
+        BpfInteractiveObject networkObject = replica.GetComponent<BpfInteractiveObject>();
+        if (networkObject != null)
+        {
+            networkObject.ApplyResult(true, payload.held, payload.ownerClientId);
+        }
+
+        return true;
+    }
+
+    internal bool TryCompleteTargetFromNetwork(BpfObjectId id)
+    {
+        BpfInteractiveObject networkObject = BpfInteractiveRegistry.Find(id);
+        TexCore_RackAssemblyInteractable interactable = networkObject != null
+            ? networkObject.GetComponent<TexCore_RackAssemblyInteractable>()
+            : null;
+        return interactable != null && TryCompleteTargetLocal(interactable);
+    }
+
+    internal void ApplyNetworkPlacement(BpfRackPlacementResultPayload payload)
+    {
+        if (!IsActiveAtStep(payload.stepIndex) || !payload.accepted)
+        {
+            return;
+        }
+
+        RackAssemblyStepDefinition step = ActiveStep;
+        TexCore_RackAssemblyInteractable item = null;
+        for (int i = 0; i < spawnedObjects.Count; i++)
+        {
+            GameObject candidate = spawnedObjects[i];
+            TexCore_RackAssemblyInteractable candidateItem =
+                candidate != null ? candidate.GetComponent<TexCore_RackAssemblyInteractable>() : null;
+            bool matches = candidateItem != null
+                && (payload.runtimeInstanceId != 0
+                    ? candidateItem.RuntimeInstanceId == payload.runtimeInstanceId
+                    : BpfObjectIds.For(candidate).Equals(payload.id));
+            if (matches)
+            {
+                item = candidateItem;
+                break;
+            }
+        }
+
+        if (item == null && completeAssembly != null)
+        {
+            TexCore_RackAssemblyInteractable moveItem =
+                completeAssembly.GetComponent<TexCore_RackAssemblyInteractable>();
+            if (moveItem != null && BpfObjectIds.For(completeAssembly.gameObject).Equals(payload.id))
+            {
+                item = moveItem;
+            }
+        }
+
+        if (item == null
+            || payload.targetIndex < 0
+            || payload.targetIndex >= GetTargetCount(step)
+            || !completedTargets.Add(payload.targetIndex))
+        {
+            return;
+        }
+
+        previewTargets.Remove(item);
+        if (step.kind == RackAssemblyStepKind.MoveAssembly)
+        {
+            if (completeAssembly != null && step.moveTarget != null)
+            {
+                completeAssembly.SetPositionAndRotation(step.moveTarget.position, step.moveTarget.rotation);
+                FreezeAssemblyPhysics();
+            }
+        }
+        else
+        {
+            ApplyTargetCompletion(step, payload.targetIndex, item.transform);
+        }
+        item.MarkNetworkCompleted();
+        UpdateProgress(step);
+        if (payload.stepCompleted)
+        {
+            active = false;
+            SetDisplayWallTargetGuidanceVisible(false);
+            SetBackpackVisible(false);
+        }
+    }
+
+    private bool SpawnToolLocal(string toolKey)
     {
         if (!active || ActiveStep == null ||
             ActiveStep.kind != RackAssemblyStepKind.UseTool ||
             !StepAcceptsPart(ActiveStep, toolKey))
         {
             ShowHint($"当前步骤不需要{toolKey}");
-            return;
+            return false;
         }
 
         if (!partTemplates.TryGetValue(toolKey, out Transform template) || template == null)
         {
             ShowHint($"未配置{toolKey}工具");
-            return;
+            return false;
         }
 
-        SpawnInteractable(template, toolKey, true, Vector3.zero);
+        return SpawnInteractable(template, toolKey, true, Vector3.zero) != null;
     }
 
     public bool TryCompleteTarget(TexCore_RackAssemblyInteractable interactable)
+    {
+        if (Bpf.Networking.BpfRackAssemblyNetwork.TryRequestPlacement(this, interactable))
+        {
+            return false;
+        }
+
+        return TryCompleteTargetLocal(interactable);
+    }
+
+    internal bool TryCompleteTargetFromNetwork(TexCore_RackAssemblyInteractable interactable)
+    {
+        return TryCompleteTargetLocal(interactable);
+    }
+
+    private bool TryCompleteTargetLocal(TexCore_RackAssemblyInteractable interactable)
     {
         if (!active || interactable == null || ActiveStep == null || interactable.StepIndex != activeStepIndex)
         {
@@ -408,6 +634,8 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
 
             completeAssembly.SetPositionAndRotation(step.moveTarget.position, step.moveTarget.rotation);
             FreezeAssemblyPhysics();
+            Bpf.Networking.BpfRackAssemblyNetwork.BroadcastPlacementResult(
+                this, interactable, 0, true);
             CompleteCurrentStep();
             return true;
         }
@@ -421,6 +649,9 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         previewTargets.Remove(interactable);
         completedTargets.Add(targetIndex);
         ApplyTargetCompletion(step, targetIndex, interactable.transform);
+        Bpf.Networking.BpfRackAssemblyNetwork.BroadcastPlacementResult(
+            this, interactable, targetIndex,
+            completedTargets.Count >= GetTargetCount(step));
         DestroySpawned(interactable.gameObject);
         UpdateProgress(step);
 
@@ -540,17 +771,30 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         }
     }
 
-    private void SpawnInteractable(
+    private GameObject SpawnInteractable(
         Transform template,
         string itemKey,
         bool tool,
-        Vector3 spawnEulerOffset)
+        Vector3 spawnEulerOffset,
+        ulong runtimeInstanceId = 0,
+        bool publishNetwork = true,
+        Vector3? overridePosition = null,
+        Quaternion? overrideRotation = null)
     {
+        if (runtimeInstanceId == 0)
+        {
+            runtimeInstanceId = Bpf.Networking.BpfRackAssemblyNetwork.AllocateRuntimeId();
+        }
+
         Transform destinationParent = temporaryArea != null ? temporaryArea.parent : transform;
         GameObject spawned = InstantiatePreservingWorldScale(template, destinationParent);
         spawned.name = $"{spawnedObjectPrefix}_{itemKey}_取出";
         spawned.SetActive(true);
         ApplySpawnEulerOffset(spawned, spawnEulerOffset);
+        if (overridePosition.HasValue && overrideRotation.HasValue)
+        {
+            spawned.transform.SetPositionAndRotation(overridePosition.Value, overrideRotation.Value);
+        }
         RemoveLegacyIdentity(spawned);
 
         ObjectManipulator manipulator = spawned.GetComponent<ObjectManipulator>();
@@ -569,13 +813,66 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
         }
         TexCore_BackpackPhysics.Stabilize(spawned);
 
+        Bpf.Networking.BpfObjectIds.RegisterRuntimeId(spawned.transform, runtimeInstanceId);
         TexCore_RackAssemblyInteractable item = spawned.AddComponent<TexCore_RackAssemblyInteractable>();
-        item.Initialize(this, activeStepIndex, itemKey, tool);
+        item.Initialize(this, activeStepIndex, itemKey, tool, runtimeInstanceId);
         AddNameLabel(spawned, itemKey);
         spawnedObjects.Add(spawned);
 
         // 运行期生成物不在场景加载扫描范围内，这里补挂联机抓取组件。
-        Bpf.Networking.BpfInteractiveRegistry.EnsureRuntimeRegistration(spawned);
+        Bpf.Networking.BpfInteractiveRegistry.EnsureRuntimeRegistration(spawned, runtimeInstanceId);
+        if (publishNetwork)
+        {
+            Bpf.Networking.BpfRackAssemblyNetwork.RegisterAndBroadcastSpawn(
+                this, item, spawned);
+        }
+        else
+        {
+            Bpf.Networking.BpfRackAssemblyNetwork.RegisterReplica(
+                this, item, spawned, runtimeInstanceId);
+        }
+
+        return spawned;
+    }
+
+    internal GameObject FindSpawnedObject(ulong runtimeInstanceId)
+    {
+        for (int i = 0; i < spawnedObjects.Count; i++)
+        {
+            GameObject candidate = spawnedObjects[i];
+            TexCore_RackAssemblyInteractable item =
+                candidate != null ? candidate.GetComponent<TexCore_RackAssemblyInteractable>() : null;
+            if (item != null && item.RuntimeInstanceId == runtimeInstanceId)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>会话结束/离开房间时清掉本机所有动态实例（不广播）。</summary>
+    internal void ClearNetworkInstances()
+    {
+        ClearSpawnedObjects();
+    }
+
+    internal void RemoveReplicatedObject(GameObject target)
+    {
+        if (target == null)
+        {
+            return;
+        }
+
+        TexCore_RackAssemblyInteractable item = target.GetComponent<TexCore_RackAssemblyInteractable>();
+        item?.HideGuidance();
+        spawnedObjects.Remove(target);
+        if (item != null)
+        {
+            previewTargets.Remove(item);
+        }
+
+        Destroy(target);
     }
 
     /// <summary>
@@ -1804,6 +2101,10 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
             : null;
         item?.HideGuidance();
         spawnedObjects.Remove(spawned);
+        if (item != null)
+        {
+            Bpf.Networking.BpfRackAssemblyNetwork.Despawn(item.RuntimeInstanceId);
+        }
         Destroy(spawned);
     }
 
@@ -1816,6 +2117,10 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
             {
                 TexCore_RackAssemblyInteractable item = spawned.GetComponent<TexCore_RackAssemblyInteractable>();
                 item?.HideGuidance();
+                if (item != null)
+                {
+                    Bpf.Networking.BpfRackAssemblyNetwork.Despawn(item.RuntimeInstanceId);
+                }
                 Destroy(spawned);
             }
         }
@@ -1854,7 +2159,16 @@ public sealed class TexCore_RackAssemblyInteractable : MonoBehaviour
     public int StepIndex { get; private set; }
     public string ItemKey { get; private set; }
 
-    public void Initialize(TexCore_RackAssemblyController owner, int stepIndex, string itemKey, bool tool)
+    public bool IsTool { get; private set; }
+
+    public ulong RuntimeInstanceId { get; private set; }
+
+    public void Initialize(
+        TexCore_RackAssemblyController owner,
+        int stepIndex,
+        string itemKey,
+        bool tool,
+        ulong runtimeInstanceId = 0)
     {
         if (manipulator != null)
         {
@@ -1863,6 +2177,8 @@ public sealed class TexCore_RackAssemblyInteractable : MonoBehaviour
         controller = owner;
         StepIndex = stepIndex;
         ItemKey = itemKey;
+        IsTool = tool;
+        RuntimeInstanceId = runtimeInstanceId;
         completed = false;
         manipulator = GetComponent<ObjectManipulator>();
         if (manipulator != null)
@@ -1934,6 +2250,16 @@ public sealed class TexCore_RackAssemblyInteractable : MonoBehaviour
 
     public void HideGuidance()
     {
+        SetGuidanceVisible(false);
+    }
+
+    /// <summary>
+    /// Client 套用 Host 的权威放置结果时调用：只置完成标记并收起指引，
+    /// 不再走 HandleReleased 的本地判定，避免客户端自行推进步骤。
+    /// </summary>
+    public void MarkNetworkCompleted()
+    {
+        completed = true;
         SetGuidanceVisible(false);
     }
 

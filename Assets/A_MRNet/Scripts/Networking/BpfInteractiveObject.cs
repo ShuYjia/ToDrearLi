@@ -107,6 +107,15 @@ namespace Bpf.Networking
             }
         }
 
+        private void OnDestroy()
+        {
+            BpfObjectIds.UnregisterRuntimeId(transform);
+            if (id.runtimeInstanceId != 0)
+            {
+                BpfObjectStateRegistry.Remove(id);
+            }
+        }
+
         private void Update()
         {
             BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
@@ -371,6 +380,15 @@ namespace Bpf.Networking
                 return; // 只有 Host 裁决
             }
 
+            if (payload.clientId != senderClientId)
+            {
+                BpfNetLog.Warning(LogTag, "request_identity_mismatch",
+                    "抓取请求自报 clientId=" + payload.clientId
+                    + "，实际发送者=" + senderClientId);
+                SendResult(payload.id, false, false, 0);
+                return;
+            }
+
             BpfInteractiveObject target = BpfInteractiveRegistry.Find(payload.id);
             if (target == null)
             {
@@ -387,30 +405,30 @@ namespace Bpf.Networking
             if (payload.grab)
             {
                 if (BpfObjectStateRegistry.TryGet(payload.id, out BpfObjectState existing)
-                    && existing.used && existing.ownerClientId != payload.clientId)
+                    && existing.used && existing.ownerClientId != senderClientId)
                 {
                     granted = false; // 被其他客户端占着
                     BpfNetLog.Warning(LogTag, "request_rejected",
-                        "对象已占用，拒绝 clientId=" + payload.clientId + "：" + payload.id);
+                        "对象已占用，拒绝 clientId=" + senderClientId + "：" + payload.id);
                 }
                 else
                 {
-                    BpfObjectStateRegistry.Set(payload.id, true, payload.clientId, 1);
+                    BpfObjectStateRegistry.Set(payload.id, true, senderClientId, 1);
                     held = true;
-                    owner = payload.clientId;
+                    owner = senderClientId;
                     BpfNetLog.Info(LogTag, "request_granted",
-                        "批准 clientId=" + payload.clientId + " 抓取：" + payload.id);
+                        "批准 clientId=" + senderClientId + " 抓取：" + payload.id);
                 }
             }
             else
             {
                 // 释放：仅拥有者可释放；未占用时幂等成功
                 if (BpfObjectStateRegistry.TryGet(payload.id, out BpfObjectState existing)
-                    && existing.used && existing.ownerClientId == payload.clientId)
+                    && existing.used && existing.ownerClientId == senderClientId)
                 {
                     BpfObjectStateRegistry.Set(payload.id, false, 0, 0);
                     BpfNetLog.Info(LogTag, "request_released",
-                        "clientId=" + payload.clientId + " 释放：" + payload.id);
+                        "clientId=" + senderClientId + " 释放：" + payload.id);
                 }
 
                 granted = true;

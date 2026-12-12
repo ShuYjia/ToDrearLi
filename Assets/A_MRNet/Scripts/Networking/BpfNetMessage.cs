@@ -58,6 +58,147 @@ namespace Bpf.Networking
         public const string InteractionRequest = "bpf/interaction_request";
         public const string TopicState = "bpf/topic_state";
         public const string ObjectSnapshot = "bpf/object_snapshot";
+
+        /// <summary>货架装配召唤请求（Client -> Host）。</summary>
+        public const string RackSpawnRequest = "bpf/rack_spawn_request";
+        /// <summary>Host 权威货架实例生成/晚加入快照（Host -> Client）。</summary>
+        public const string RackSpawn = "bpf/rack_spawn";
+        public const string RackSnapshot = "bpf/rack_snapshot";
+        /// <summary>召唤请求结果（Host -> 请求 Client）。</summary>
+        public const string RackSpawnResult = "bpf/rack_spawn_result";
+        /// <summary>Host 权威销毁货架动态实例（Host -> Client）。</summary>
+        public const string RackDespawn = "bpf/rack_despawn";
+        /// <summary>货架部件放置请求（Client -> Host）。</summary>
+        public const string RackPlacementRequest = "bpf/rack_placement_request";
+        /// <summary>Host 权威放置结果（Host -> Client）。</summary>
+        public const string RackPlacementResult = "bpf/rack_placement_result";
+    }
+
+    public struct BpfRackSpawnRequestPayload : INetworkSerializable
+    {
+        public ulong requestId;
+        public FixedString64Bytes nodeName;
+        public FixedString64Bytes topicName;
+        public FixedString64Bytes itemKey;
+        public int stepIndex;
+        public bool tool;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref requestId);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref topicName);
+            serializer.SerializeValue(ref itemKey);
+            serializer.SerializeValue(ref stepIndex);
+            serializer.SerializeValue(ref tool);
+        }
+    }
+
+    /// <summary>
+    /// Host 权威动态实例描述；位置和旋转都在三点校准后的会话空间中。
+    /// 同一载荷用于实时生成广播和晚加入快照。
+    /// </summary>
+    public struct BpfRackAssemblyEntityPayload : INetworkSerializable
+    {
+        public ulong runtimeInstanceId;
+        public FixedString64Bytes sceneName;
+        public FixedString64Bytes objectName;
+        public FixedString64Bytes nodeName;
+        public FixedString64Bytes topicName;
+        public FixedString64Bytes itemKey;
+        public int stepIndex;
+        public bool tool;
+        public float posX, posY, posZ;
+        public float rotX, rotY, rotZ, rotW;
+        public bool held;
+        public ulong ownerClientId;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref runtimeInstanceId);
+            serializer.SerializeValue(ref sceneName);
+            serializer.SerializeValue(ref objectName);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref topicName);
+            serializer.SerializeValue(ref itemKey);
+            serializer.SerializeValue(ref stepIndex);
+            serializer.SerializeValue(ref tool);
+            serializer.SerializeValue(ref posX);
+            serializer.SerializeValue(ref posY);
+            serializer.SerializeValue(ref posZ);
+            serializer.SerializeValue(ref rotX);
+            serializer.SerializeValue(ref rotY);
+            serializer.SerializeValue(ref rotZ);
+            serializer.SerializeValue(ref rotW);
+            serializer.SerializeValue(ref held);
+            serializer.SerializeValue(ref ownerClientId);
+        }
+    }
+
+    public struct BpfRackSpawnResultPayload : INetworkSerializable
+    {
+        public ulong requestId;
+        public bool accepted;
+        public FixedString128Bytes reason;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref requestId);
+            serializer.SerializeValue(ref accepted);
+            serializer.SerializeValue(ref reason);
+        }
+    }
+
+    public struct BpfRackDespawnPayload : INetworkSerializable
+    {
+        public ulong runtimeInstanceId;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref runtimeInstanceId);
+        }
+    }
+
+    public struct BpfRackPlacementRequestPayload : INetworkSerializable
+    {
+        public ulong runtimeInstanceId;
+        public BpfObjectId id;
+        public FixedString64Bytes nodeName;
+        public FixedString64Bytes topicName;
+        public int stepIndex;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref runtimeInstanceId);
+            serializer.SerializeValue(ref id);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref topicName);
+            serializer.SerializeValue(ref stepIndex);
+        }
+    }
+
+    public struct BpfRackPlacementResultPayload : INetworkSerializable
+    {
+        public ulong runtimeInstanceId;
+        public BpfObjectId id;
+        public FixedString64Bytes nodeName;
+        public FixedString64Bytes topicName;
+        public int stepIndex;
+        public int targetIndex;
+        public bool stepCompleted;
+        public bool accepted;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref runtimeInstanceId);
+            serializer.SerializeValue(ref id);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref topicName);
+            serializer.SerializeValue(ref stepIndex);
+            serializer.SerializeValue(ref targetIndex);
+            serializer.SerializeValue(ref stepCompleted);
+            serializer.SerializeValue(ref accepted);
+        }
     }
 
     /// <summary>

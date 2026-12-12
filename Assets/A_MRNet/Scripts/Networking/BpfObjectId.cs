@@ -26,15 +26,24 @@ namespace Bpf.Networking
         /// <summary>同名消歧用的完整层级路径；无冲突对象为空串。</summary>
         public FixedString512Bytes path;
 
-        public BpfObjectId(string scene, string obj) : this(scene, obj, null)
+        /// <summary>Host 分配的运行时实例身份；静态场景对象为 0。</summary>
+        public ulong runtimeInstanceId;
+
+        public BpfObjectId(string scene, string obj) : this(scene, obj, null, 0)
         {
         }
 
         public BpfObjectId(string scene, string obj, string hierarchyPath)
+            : this(scene, obj, hierarchyPath, 0)
+        {
+        }
+
+        public BpfObjectId(string scene, string obj, string hierarchyPath, ulong instanceId)
         {
             sceneName = new FixedString64Bytes(scene ?? string.Empty);
             objectName = new FixedString64Bytes(obj ?? string.Empty);
             path = new FixedString512Bytes(hierarchyPath ?? string.Empty);
+            runtimeInstanceId = instanceId;
         }
 
         /// <summary>是否带层级路径（即该名字在场景里不唯一）。</summary>
@@ -48,13 +57,15 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref objectName);
             // 读写顺序必须与字段声明顺序一致，两端任一侧增删字段都要提升协议版本。
             serializer.SerializeValue(ref path);
+            serializer.SerializeValue(ref runtimeInstanceId);
         }
 
         public bool Equals(BpfObjectId other)
         {
             return sceneName.Equals(other.sceneName)
                 && objectName.Equals(other.objectName)
-                && path.Equals(other.path);
+                && path.Equals(other.path)
+                && runtimeInstanceId == other.runtimeInstanceId;
         }
 
         public override bool Equals(object obj)
@@ -70,6 +81,7 @@ namespace Bpf.Networking
                 hash = hash * 31 + sceneName.GetHashCode();
                 hash = hash * 31 + objectName.GetHashCode();
                 hash = hash * 31 + path.GetHashCode();
+                hash = hash * 31 + runtimeInstanceId.GetHashCode();
                 return hash;
             }
         }
@@ -77,6 +89,11 @@ namespace Bpf.Networking
         public override string ToString()
         {
             string head = sceneName.ToString() + "/" + objectName.ToString();
+            if (runtimeInstanceId != 0)
+            {
+                return head + "#" + runtimeInstanceId;
+            }
+
             return path.Length > 0 ? head + "@" + path.ToString() : head;
         }
     }
@@ -99,6 +116,8 @@ namespace Bpf.Networking
 
         private static readonly Dictionary<Transform, BpfObjectId> SceneIds =
             new Dictionary<Transform, BpfObjectId>();
+        private static readonly Dictionary<Transform, ulong> RuntimeIds =
+            new Dictionary<Transform, ulong>();
 
         /// <summary>场景表版本号，便于诊断一次会话内是否重建过。</summary>
         public static int SceneMapVersion { get; private set; }
@@ -163,12 +182,40 @@ namespace Bpf.Networking
             }
         }
 
-        /// <summary>取对象 ID：场景表命中则用预计算结果，否则回退 scene+name。</summary>
+        /// <summary>
+        /// Registers an explicit Host-issued identity before BpfInteractiveObject is
+        /// added. Dynamic instances must never infer identity from a duplicate name.
+        /// </summary>
+        public static void RegisterRuntimeId(Transform target, ulong instanceId)
+        {
+            if (target == null || instanceId == 0)
+            {
+                return;
+            }
+
+            RuntimeIds[target] = instanceId;
+        }
+
+        public static void UnregisterRuntimeId(Transform target)
+        {
+            if (target != null)
+            {
+                RuntimeIds.Remove(target);
+            }
+        }
+
+        /// <summary>取对象 ID：运行时 Host ID 优先，其次静态场景表，最后兼容旧回退。</summary>
         public static BpfObjectId For(Transform target)
         {
             if (target == null)
             {
                 return default;
+            }
+
+            if (RuntimeIds.TryGetValue(target, out ulong runtimeId))
+            {
+                return new BpfObjectId(
+                    target.gameObject.scene.name, target.name, null, runtimeId);
             }
 
             BpfObjectId id;
@@ -196,6 +243,12 @@ namespace Bpf.Networking
             if (target == null)
             {
                 return default;
+            }
+
+            if (RuntimeIds.TryGetValue(target.transform, out ulong runtimeId))
+            {
+                return new BpfObjectId(
+                    target.scene.name, target.name, null, runtimeId);
             }
 
             BpfObjectId id;

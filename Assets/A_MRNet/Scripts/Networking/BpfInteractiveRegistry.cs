@@ -79,14 +79,9 @@ namespace Bpf.Networking
         /// 之后调用：补挂 BpfInteractiveObject 并进入注册表。
         /// 场景加载时的 ScanActiveScene 只在切场景那一刻扫一次，看不到运行期生成物。
         /// </summary>
-        public static void EnsureRuntimeRegistration(GameObject target)
+        public static void EnsureRuntimeRegistration(GameObject target, ulong runtimeInstanceId = 0)
         {
             if (!Application.isPlaying || target == null)
-            {
-                return;
-            }
-
-            if (target.GetComponent<BpfInteractiveObject>() != null)
             {
                 return;
             }
@@ -96,7 +91,15 @@ namespace Bpf.Networking
                 return; // 没有抓取能力的物体不进抓取注册表
             }
 
-            target.AddComponent<BpfInteractiveObject>();
+            if (runtimeInstanceId != 0)
+            {
+                BpfObjectIds.RegisterRuntimeId(target.transform, runtimeInstanceId);
+            }
+
+            if (target.GetComponent<BpfInteractiveObject>() == null)
+            {
+                target.AddComponent<BpfInteractiveObject>();
+            }
         }
 
         /// <summary>
