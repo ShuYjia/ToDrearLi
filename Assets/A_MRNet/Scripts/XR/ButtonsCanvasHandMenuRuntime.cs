@@ -260,10 +260,18 @@ namespace App.Runtime.HandMenu
             isLeftPrimaryPressed = false;
             if (!wasLongPress)
             {
-                ShowButtonsCanvas(
-                    activeButtonsCanvas != null ? activeButtonsCanvas.gameObject : null,
-                    linkedSingleMenuCanvas,
-                    linkedBackpackUi);
+                if (visibleUi == VisibleUi.Buttons)
+                {
+                    controllerMenuVisible = ToggleControllerVisibility(controllerMenuVisible);
+                    SetButtonsCanvasVisible(controllerMenuVisible, false);
+                }
+                else
+                {
+                    ShowButtonsCanvas(
+                        activeButtonsCanvas != null ? activeButtonsCanvas.gameObject : null,
+                        linkedSingleMenuCanvas,
+                        linkedBackpackUi);
+                }
             }
         }
 
@@ -343,14 +351,12 @@ namespace App.Runtime.HandMenu
             ConfigureLinkedSceneUi(singleMenuCanvas, backpackUi);
 
             ControllerLookup controllerLookup = FindObjectOfType<ControllerLookup>(true);
-            if (controllerLookup == null)
-            {
-                return;
-            }
-
+            XRBaseInteractor leftInteractor = controllerLookup != null
+                ? FindRayInteractor(controllerLookup.LeftHandController)
+                : null;
             isConfigured = Configure(
                 activeButtonsCanvas.gameObject,
-                FindRayInteractor(controllerLookup.LeftHandController),
+                leftInteractor,
                 null);
             if (isConfigured)
             {
@@ -363,10 +369,12 @@ namespace App.Runtime.HandMenu
             GameObject singleMenuCanvas,
             GameObject backpackUi)
         {
-            if (buttonsCanvas == null || singleMenuCanvas == null || backpackUi == null)
+            if (buttonsCanvas == null)
             {
                 return false;
             }
+
+            ShowButtonsCanvas(buttonsCanvas, singleMenuCanvas, backpackUi);
 
             Transform listItemsParent = buttonsCanvas.transform.Find(ListItemsParentPath);
             if (listItemsParent == null)
@@ -376,12 +384,10 @@ namespace App.Runtime.HandMenu
 
             PressableButton singleMenuButton = FindButton(listItemsParent, SingleMenuButtonName);
             PressableButton backpackButton = FindButton(listItemsParent, BackpackButtonName);
-            if (singleMenuButton == null || backpackButton == null)
-            {
-                return false;
-            }
 
-            if (SceneButtonBindingIds.Add(singleMenuButton.GetInstanceID()))
+            if (singleMenuButton != null &&
+                singleMenuCanvas != null &&
+                SceneButtonBindingIds.Add(singleMenuButton.GetInstanceID()))
             {
                 singleMenuButton.OnClicked.AddListener(() => ShowSingleMenuCanvas(
                     buttonsCanvas,
@@ -389,7 +395,9 @@ namespace App.Runtime.HandMenu
                     backpackUi));
             }
 
-            if (SceneButtonBindingIds.Add(backpackButton.GetInstanceID()))
+            if (backpackButton != null &&
+                backpackUi != null &&
+                SceneButtonBindingIds.Add(backpackButton.GetInstanceID()))
             {
                 backpackButton.OnClicked.AddListener(() => ShowBackpackUi(
                     buttonsCanvas,
@@ -397,8 +405,7 @@ namespace App.Runtime.HandMenu
                     backpackUi));
             }
 
-            ShowButtonsCanvas(buttonsCanvas, singleMenuCanvas, backpackUi);
-            return true;
+            return singleMenuButton != null || backpackButton != null;
         }
 
         public static void ShowButtonsCanvas(
@@ -509,7 +516,7 @@ namespace App.Runtime.HandMenu
 
             linkedSingleMenuCanvas = singleMenuCanvas;
             linkedBackpackUi = backpackUi;
-            if (linkedSingleMenuCanvas == null || linkedBackpackUi == null)
+            if (linkedSingleMenuCanvas == null && linkedBackpackUi == null)
             {
                 return;
             }

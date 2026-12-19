@@ -86,6 +86,27 @@ public sealed class ButtonsCanvasHandMenuRuntimeTests
     }
 
     [Test]
+    public void Configure_UsesHandJointWhenControllerLookupIsUnavailable()
+    {
+        buttonsCanvas = new GameObject("Buttons Canvas", typeof(RectTransform), typeof(Canvas));
+
+        Type runtimeType = AppDomain.CurrentDomain.GetAssemblies()
+            .Single(assembly => assembly.GetName().Name == "Assembly-CSharp")
+            .GetType("App.Runtime.HandMenu.ButtonsCanvasHandMenuRuntime");
+        MethodInfo configureMethod = runtimeType.GetMethod(
+            "Configure", BindingFlags.Public | BindingFlags.Static);
+        bool configured = (bool)configureMethod.Invoke(
+            null,
+            new object[] { buttonsCanvas, null, null });
+
+        SolverHandler solverHandler = buttonsCanvas.GetComponent<SolverHandler>();
+        Assert.That(configured, Is.True);
+        Assert.That(solverHandler, Is.Not.Null);
+        Assert.That(solverHandler.TrackedTargetType, Is.EqualTo(TrackedObjectType.HandJoint));
+        Assert.That(solverHandler.TrackedHandedness, Is.EqualTo(Handedness.Left));
+    }
+
+    [Test]
     public void LeftX_UsesAShortPressToToggleAndAHoldToFollowTheLeftHand()
     {
         Type runtimeType = AppDomain.CurrentDomain.GetAssemblies()
@@ -169,6 +190,39 @@ public sealed class ButtonsCanvasHandMenuRuntimeTests
         Assert.That(buttonsCanvas.activeSelf, Is.True);
         Assert.That(singleMenuCanvas.activeSelf, Is.False);
         Assert.That(backpackUi.activeSelf, Is.False);
+    }
+
+    [Test]
+    public void ConfigureSceneButtonActions_HidesOtherUiWhenBackpackIsMissing()
+    {
+        buttonsCanvas = new GameObject("Buttons Canvas");
+        Transform listItems = new GameObject("ListItems").transform;
+        listItems.SetParent(buttonsCanvas.transform, false);
+        Transform parentObject = new GameObject("ParentObject").transform;
+        parentObject.SetParent(listItems, false);
+
+        GameObject singleMenuButtonObject = new GameObject("List Item");
+        singleMenuButtonObject.transform.SetParent(parentObject, false);
+        PressableButton singleMenuButton = singleMenuButtonObject.AddComponent<PressableButton>();
+        singleMenuCanvas = new GameObject("Single Menu Canvas");
+
+        Type runtimeType = AppDomain.CurrentDomain.GetAssemblies()
+            .Single(assembly => assembly.GetName().Name == "Assembly-CSharp")
+            .GetType("App.Runtime.HandMenu.ButtonsCanvasHandMenuRuntime");
+        MethodInfo configureButtonsMethod = runtimeType.GetMethod(
+            "ConfigureSceneButtonActions",
+            BindingFlags.Public | BindingFlags.Static);
+        bool configured = (bool)configureButtonsMethod.Invoke(
+            null,
+            new object[] { buttonsCanvas, singleMenuCanvas, null });
+
+        Assert.That(configured, Is.True);
+        Assert.That(buttonsCanvas.activeSelf, Is.True);
+        Assert.That(singleMenuCanvas.activeSelf, Is.False);
+
+        singleMenuButton.OnClicked.Invoke();
+        Assert.That(buttonsCanvas.activeSelf, Is.False);
+        Assert.That(singleMenuCanvas.activeSelf, Is.True);
     }
 
     [Test]

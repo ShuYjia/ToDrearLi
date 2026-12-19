@@ -246,8 +246,10 @@ namespace App.Runtime.HandMenu
             activeHolster = FindDashHolster();
             if (activeHolster == null) return;
             ControllerLookup controllerLookup = FindObjectOfType<ControllerLookup>(true);
-            if (controllerLookup == null) return;
-            isConfigured = Configure(activeHolster, FindRayInteractor(controllerLookup.LeftHandController), null);
+            XRBaseInteractor leftInteractor = controllerLookup != null
+                ? FindRayInteractor(controllerLookup.LeftHandController)
+                : null;
+            isConfigured = Configure(activeHolster, leftInteractor, null);
             if (isConfigured)
             {
                 CaptureScenePose();

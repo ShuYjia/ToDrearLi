@@ -66,6 +66,24 @@ public sealed class DashHolsterHandMenuRuntimeTests
     }
 
     [Test]
+    public void Configure_UsesHandJointWhenControllerLookupIsUnavailable()
+    {
+        holster = new GameObject("Dash Holster");
+
+        MethodInfo configureMethod = FindRuntimeType().GetMethod(
+            "Configure", BindingFlags.Public | BindingFlags.Static);
+        bool configured = (bool)configureMethod.Invoke(
+            null,
+            new object[] { holster, null, null });
+
+        SolverHandler solverHandler = holster.GetComponent<SolverHandler>();
+        Assert.That(configured, Is.True);
+        Assert.That(solverHandler, Is.Not.Null);
+        Assert.That(solverHandler.TrackedTargetType, Is.EqualTo(TrackedObjectType.HandJoint));
+        Assert.That(solverHandler.TrackedHandedness, Is.EqualTo(Handedness.Left));
+    }
+
+    [Test]
     public void GestureRequiresPalmToFaceAngleAndDistance()
     {
         MethodInfo gestureMethod = FindRuntimeType().GetMethod(
