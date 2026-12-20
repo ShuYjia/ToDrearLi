@@ -187,11 +187,13 @@ public sealed class TexCore_OrderedPlacementStep : TexCore_InteracterBase, ITexC
             manipulator.lastSelectExited.RemoveListener(HandleReleased);
         }
 
+        BpfGrabGate.ClearGate(manipulator, this);
         base.OnDisabel();
     }
 
     private void OnDestroy()
     {
+        BpfGrabGate.ClearGate(manipulator, this);
         if (guideRoot != null)
         {
             if (Application.isPlaying)
@@ -764,15 +766,20 @@ public sealed class TexCore_OrderedPlacementStep : TexCore_InteracterBase, ITexC
 
     private void SetManipulationEnabled(bool enabled)
     {
-        if (!enabled && IsInteractionSourceRequiredByAnotherActiveStep())
+        if (manipulator == null)
         {
             return;
         }
 
-        if (manipulator != null)
+        if (!enabled && IsInteractionSourceRequiredByAnotherActiveStep())
         {
-            manipulator.enabled = enabled;
+            // 同一交互源被另一个活动步骤共享：本步骤不再登记阻止，
+            // 由那个步骤的许可决定最终状态，避免互相覆盖。
+            BpfGrabGate.ClearGate(manipulator, this);
+            return;
         }
+
+        BpfGrabGate.SetGate(manipulator, this, enabled);
     }
 
     private bool IsInteractionSourceRequiredByAnotherActiveStep()

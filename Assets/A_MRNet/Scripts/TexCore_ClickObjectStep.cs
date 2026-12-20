@@ -40,6 +40,9 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
     private bool stepActive;
     private bool completed;
     private bool userCompleted;
+    private bool prerequisiteLocked;
+    private readonly object manipulationGate = new object();
+    private readonly object prerequisiteGate = new object();
     private GameObject guidanceRoot;
     private LineRenderer guidanceOutline;
     private LineRenderer guidanceArrow;
@@ -152,11 +155,13 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
         }
 
         SetGuidanceVisible(false);
+        ClearManipulationGates();
         base.OnDisabel();
     }
 
     private void OnDestroy()
     {
+        ClearManipulationGates();
         if (guidanceRoot != null)
         {
             if (Application.isPlaying) Destroy(guidanceRoot);
@@ -179,11 +184,16 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
 
     private void LateUpdate()
     {
-        if (HasIncompletePrerequisites() &&
-            !TexCore_OrderedPlacementStep.IsSourceRequiredByActiveStep(
-                InteractionSource))
+        bool shouldLock = HasIncompletePrerequisites() &&
+                          !TexCore_OrderedPlacementStep.IsSourceRequiredByActiveStep(
+                              InteractionSource);
+        if (shouldLock)
         {
             ForcePrerequisiteLock();
+        }
+        else if (prerequisiteLocked)
+        {
+            ClearPrerequisiteLock();
         }
     }
 
@@ -334,13 +344,23 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
             pressableButton.enabled = allow;
         }
 
-        if (objectManipulators != null && completeOnGrabRelease && !preserveSharedSource)
+        if (objectManipulators != null && completeOnGrabRelease)
         {
             foreach (ObjectManipulator manipulator in objectManipulators)
             {
-                if (manipulator != null)
+                if (manipulator == null)
                 {
-                    manipulator.enabled = allow;
+                    continue;
+                }
+
+                // 共享交互源时撤销本步骤的许可，由另一个活动步骤的门控决定。
+                if (preserveSharedSource)
+                {
+                    BpfGrabGate.ClearGate(manipulator, manipulationGate);
+                }
+                else
+                {
+                    BpfGrabGate.SetGate(manipulator, manipulationGate, allow);
                 }
             }
         }
@@ -383,10 +403,14 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
             {
                 if (manipulator != null)
                 {
-                    manipulator.enabled = false;
+                    // 只登记本脚本的前置条件门控，不直接写 enabled，
+                    // 否则会盖掉网络占用和其它步骤的许可。
+                    BpfGrabGate.SetGate(manipulator, prerequisiteGate, false);
                 }
             }
         }
+
+        prerequisiteLocked = true;
 
         if (colliders != null)
         {
@@ -400,6 +424,44 @@ public sealed class TexCore_ClickObjectStep : TexCore_InteracterBase, ITexCoreUs
         }
 
         SetRigidbodiesLocked(true);
+    }
+
+    /// <summary>前置条件解锁：移除本脚本门控，并恢复按钮/碰撞体/刚体状态。</summary>
+    private void ClearPrerequisiteLock()
+    {
+        if (objectManipulators != null)
+        {
+            foreach (ObjectManipulator manipulator in objectManipulators)
+            {
+                if (manipulator != null)
+                {
+                    BpfGrabGate.ClearGate(manipulator, prerequisiteGate);
+                }
+            }
+        }
+
+        prerequisiteLocked = false;
+        ApplyInteractionState();
+    }
+
+    /// <summary>脚本禁用/销毁时撤销本脚本登记的全部抓取门控。</summary>
+    private void ClearManipulationGates()
+    {
+        if (objectManipulators != null)
+        {
+            foreach (ObjectManipulator manipulator in objectManipulators)
+            {
+                if (manipulator == null)
+                {
+                    continue;
+                }
+
+                BpfGrabGate.ClearGate(manipulator, manipulationGate);
+                BpfGrabGate.ClearGate(manipulator, prerequisiteGate);
+            }
+        }
+
+        prerequisiteLocked = false;
     }
 
     private void SetRigidbodiesLocked(bool locked)

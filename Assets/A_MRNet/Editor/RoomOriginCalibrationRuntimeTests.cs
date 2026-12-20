@@ -21,6 +21,8 @@ public sealed class RoomOriginCalibrationRuntimeTests
         createdButtonsCanvas = null;
         DestroyRuntimeObjects();
         RoomOriginCalibrationSession.Clear();
+        App.Runtime.HandMenu.DashHolsterHandMenuRuntime.SetCalibrationSuppressed(false);
+        App.Runtime.HandMenu.DashHolsterHandMenuRuntime.SetCoopTabSuppressed(false);
     }
 
     [TearDown]
@@ -33,6 +35,8 @@ public sealed class RoomOriginCalibrationRuntimeTests
         }
 
         RoomOriginCalibrationSession.Clear();
+        App.Runtime.HandMenu.DashHolsterHandMenuRuntime.SetCalibrationSuppressed(false);
+        App.Runtime.HandMenu.DashHolsterHandMenuRuntime.SetCoopTabSuppressed(false);
     }
 
     [Test]
@@ -249,6 +253,18 @@ public sealed class RoomOriginCalibrationRuntimeTests
         GameObject panelObject = FindRuntimeObject("Room Origin Calibration Panel");
         Assert.That(panelObject, Is.Not.Null);
         Assert.That(panelObject.activeSelf, Is.False);
+    }
+
+    [Test]
+    public void BeginCalibration_SuppressesDashHolsterHandMenuUntilClosed()
+    {
+        RoomOriginCalibrationManager manager = CreateManager();
+
+        manager.BeginCalibration();
+        Assert.That(App.Runtime.HandMenu.DashHolsterHandMenuRuntime.IsSuppressed, Is.True);
+
+        manager.CancelCalibration();
+        Assert.That(App.Runtime.HandMenu.DashHolsterHandMenuRuntime.IsSuppressed, Is.False);
     }
 
     private static RoomOriginCalibrationManager CreateManager()

@@ -60,7 +60,13 @@ public sealed class TexCore_GrabStep : TexCore_InteracterBase, IBpfNetworkStepRe
             manipulator.firstSelectEntered.RemoveListener(HandleGrabbed);
         }
 
+        BpfGrabGate.ClearGate(manipulator, this);
         base.OnDisabel();
+    }
+
+    private void OnDestroy()
+    {
+        BpfGrabGate.ClearGate(manipulator, this);
     }
 
     public override void UnFinished()
@@ -156,7 +162,7 @@ public sealed class TexCore_GrabStep : TexCore_InteracterBase, IBpfNetworkStepRe
         {
             manipulator.AllowedManipulations = TransformFlags.Move;
             TexCore_03NoScalePolicy.Enforce(manipulator);
-            manipulator.enabled = enabled;
+            BpfGrabGate.SetGate(manipulator, this, enabled);
         }
 
         foreach (Renderer item in renderers)

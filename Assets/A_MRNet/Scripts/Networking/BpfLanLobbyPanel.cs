@@ -69,6 +69,7 @@ namespace Bpf.Networking
         private GameObject calibrationSection;
         private GameObject lobbySection;
         private Button leaveButton;
+        private Button backButton;
         private Button createButton;
         private Button startButton;
         private Button calibrateButton;
@@ -290,6 +291,12 @@ namespace Bpf.Networking
                 titleText.text = compact ? "多人协作（进行中）" : "局域网多人协作";
             }
 
+            if (backButton != null)
+            {
+                backButton.interactable = !compact
+                    && (bootstrap == null || bootstrap.SessionPhase == BpfSessionPhase.Offline);
+            }
+
             RefreshPlacement(immediate: true);
             BpfNetLog.Info(LogTag, compact ? "compact_mode" : "lobby_mode",
                 "面板模式切换：" + sceneName);
@@ -411,6 +418,7 @@ namespace Bpf.Networking
 
             startButton = CreateButton(actionRow.transform, "开始业务");
             leaveButton = CreateButton(actionRow.transform, "离开房间");
+            backButton = CreateButton(actionRow.transform, "返回");
 
             statusText = CreateLabel("状态", transform, "进入多人页即就绪：建房或扫描加入", 22,
                 TextAlignmentOptions.Left, new Color(0.75f, 0.85f, 1f));
@@ -426,6 +434,7 @@ namespace Bpf.Networking
             scanButton.onClick.AddListener(HandleScanClicked);
             joinButton.onClick.AddListener(HandleJoinClicked);
             leaveButton.onClick.AddListener(HandleLeaveClicked);
+            backButton.onClick.AddListener(HandleBackClicked);
             startButton.onClick.AddListener(HandleStartBusinessClicked);
             calibrateButton.onClick.AddListener(HandleCalibrateClicked);
             startButton.interactable = false;
@@ -486,6 +495,31 @@ namespace Bpf.Networking
         private void HandleLeaveClicked()
         {
             roomService?.LeaveRoom();
+        }
+
+        /// <summary>未进房间时点"返回"：回主页面"单人练习"子页，主页面蓝面板随之恢复。</summary>
+        private void HandleBackClicked()
+        {
+            if (bootstrap != null && bootstrap.SessionPhase != BpfSessionPhase.Offline)
+            {
+                return;
+            }
+
+            ReturnToMainPage();
+        }
+
+        /// <summary>
+        /// 回到主页面"单人练习"子页：ShowSub 会收起大厅面板并解除蓝面板抑制，
+        /// 激活后的 MainPage.OnEnable 再按默认子页（单人练习）刷新一次。
+        /// 业务场景（03）里没有 MainPage，保持现状不处理。
+        /// </summary>
+        private void ReturnToMainPage()
+        {
+            MainPage mainPage = FindObjectOfType<MainPage>(true);
+            if (mainPage != null)
+            {
+                mainPage.ShowSub(GameSubPageId.SoloPractice);
+            }
         }
 
         /// <summary>房主点击"开始业务"：经场景路由走 NGO 场景管理，全员跟进。</summary>
@@ -572,10 +606,17 @@ namespace Bpf.Networking
             // 开始业务只在大堂模式有意义（紧凑模式下人已在业务场景里）
             startButton.interactable = inRoom && isHost && !compact;
             calibrateButton.interactable = inRoom && isHost;
+            backButton.interactable = !inRoom && !compact;
 
             // 校准界面在大堂/校准中显示（数据由 BpfSessionCalibration 驱动）。
             calibrationSection.SetActive(phase == BpfSessionPhase.Lobby
                 || phase == BpfSessionPhase.Calibrating);
+
+            if (phase == BpfSessionPhase.Offline)
+            {
+                // 离房/房主结束房间：回主页面"单人练习"子页，蓝面板恢复、大厅面板收起。
+                ReturnToMainPage();
+            }
         }
 
         private void Update()

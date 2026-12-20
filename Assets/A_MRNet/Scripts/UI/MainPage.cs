@@ -51,12 +51,18 @@ public class MainPage : UIPanel
 
         if (id == GameSubPageId.Coop)
         {
+            // 进多人子页即隐藏主页面（Dash Holster），大厅面板接管全部操作。
+            App.Runtime.HandMenu.DashHolsterHandMenuRuntime.SetCoopTabSuppressed(true);
             EnterCoopLobby();
         }
-        else if (Bpf.Networking.BpfLanLobbyPanel.ActivePanel != null)
+        else
         {
-            // 切出协同子页：收起联机面板（切回时再显示）
-            Bpf.Networking.BpfLanLobbyPanel.ActivePanel.SetVisible(false);
+            // 回单人页时恢复主页面，并收起联机面板（切回时再显示）。
+            App.Runtime.HandMenu.DashHolsterHandMenuRuntime.SetCoopTabSuppressed(false);
+            if (Bpf.Networking.BpfLanLobbyPanel.ActivePanel != null)
+            {
+                Bpf.Networking.BpfLanLobbyPanel.ActivePanel.SetVisible(false);
+            }
         }
     }
 
@@ -71,8 +77,8 @@ public class MainPage : UIPanel
         Bpf.Networking.BpfLanLobbyPanel panel = Bpf.Networking.BpfLanLobbyPanel.EnsureFor();
         if (panel != null)
         {
-            // 大厅面板挂在主页面下方，避免整块面板盖住标题和单人/多人切换。
-            panel.SetLobbyAnchor((RectTransform)transform);
+            // 蓝面板在多人子页隐藏后没有可避让的锚点了：取消锚定，直接摆在脸前居中。
+            panel.SetLobbyAnchor(null);
             panel.SetVisible(true);
         }
     }

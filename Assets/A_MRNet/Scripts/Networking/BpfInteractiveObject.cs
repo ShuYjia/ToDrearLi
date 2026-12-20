@@ -44,11 +44,16 @@ namespace Bpf.Networking
         [SerializeField] private float interpolationWindow = 0.15f;
 
         private ObjectManipulator manipulator;
+        private BpfGrabGate grabGate;
         private BpfObjectId id;
         private bool registered;
 
         // 本地是否为当前拥有者（Host 仲裁通过后才置位）
         private bool localHeld;
+
+        // 网络占用门控：其他客户端持有时只更新这一个门控，
+        // 不直接覆盖步骤脚本对 manipulator.enabled 的决定。
+        private bool networkBlocked;
 
         // 抓取前位姿：Host 拒绝时用来回弹
         private bool grabPoseCaptured;
@@ -86,6 +91,7 @@ namespace Bpf.Networking
         private void Awake()
         {
             manipulator = GetComponent<ObjectManipulator>();
+            grabGate = BpfGrabGate.For(manipulator);
             // 统一走 ID 工厂：同名可抓取物由场景表补上层级路径，其余仍是 scene+name。
             id = BpfObjectIds.For(transform);
         }
@@ -95,11 +101,19 @@ namespace Bpf.Networking
             BpfInteractiveRegistry.Register(this);
             registered = true;
             HookManipulator(true);
+            if (grabGate != null)
+            {
+                grabGate.SetGate(this, !networkBlocked);
+            }
         }
 
         private void OnDisable()
         {
             HookManipulator(false);
+            if (grabGate != null)
+            {
+                grabGate.ClearGate(this);
+            }
             if (registered)
             {
                 BpfInteractiveRegistry.Unregister(this);
@@ -109,6 +123,10 @@ namespace Bpf.Networking
 
         private void OnDestroy()
         {
+            if (grabGate != null)
+            {
+                grabGate.ClearGate(this);
+            }
             BpfObjectIds.UnregisterRuntimeId(transform);
             if (id.runtimeInstanceId != 0)
             {
@@ -207,6 +225,7 @@ namespace Bpf.Networking
 
                 BpfObjectStateRegistry.Set(id, true, manager.LocalClientId, 1);
                 localHeld = true;
+                networkBlocked = false;
                 ClearInterpolationBuffer();
                 ApplyManipulatorOwnership();
                 BroadcastResult(true, true, manager.LocalClientId);
@@ -250,6 +269,7 @@ namespace Bpf.Networking
             }
 
             localHeld = false;
+            networkBlocked = false;
             ClearInterpolationBuffer();
 
             BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
@@ -408,6 +428,8 @@ namespace Bpf.Networking
                     && existing.used && existing.ownerClientId != senderClientId)
                 {
                     granted = false; // 被其他客户端占着
+                    held = true;
+                    owner = existing.ownerClientId;
                     BpfNetLog.Warning(LogTag, "request_rejected",
                         "对象已占用，拒绝 clientId=" + senderClientId + "：" + payload.id);
                 }
@@ -437,6 +459,10 @@ namespace Bpf.Networking
             }
 
             SendResult(payload.id, granted, held, owner);
+
+            // Host 本机也要看到占用变化：Client 抓住时关闭 Host 的抓取门控，
+            // Client 释放后恢复。广播只到 Client，不会回到 Host 自己。
+            target.ApplyNetworkOwnership(held, owner);
         }
 
         /// <summary>全员收到占用变更广播。</summary>
@@ -543,6 +569,7 @@ namespace Bpf.Networking
 
             bool wasHeld = localHeld;
             localHeld = held && ownerClientId == localId;
+            networkBlocked = held && ownerClientId != localId;
 
             // 所有权变化或物体已释放：丢弃旧缓冲，避免下一段抓取从旧轨迹起跳
             if (!held || localHeld || wasHeld != localHeld)
@@ -686,8 +713,23 @@ namespace Bpf.Networking
         }
 
         /// <summary>
+        /// Host 仲裁结果落到本机视图：只更新网络占用门控。
+        /// 与 <see cref="ApplyResult"/> 分开，避免 Host 侧误走“请求被拒回弹”，
+        /// 取消 Host 自己正握着物体的选择。
+        /// </summary>
+        public void ApplyNetworkOwnership(bool held, ulong ownerClientId)
+        {
+            NetworkManager manager = NetworkManager.Singleton;
+            ulong localId = manager != null && manager.IsListening ? manager.LocalClientId : 0;
+            networkBlocked = held && ownerClientId != localId;
+            ApplyManipulatorOwnership();
+        }
+
+        /// <summary>
         /// 被其他客户端占着时禁用本机 Manipulator（本地抢不到，也不和
         /// 插值打架）；空闲或自己占着时启用。
+        /// 只登记网络门控，最终开关由 <see cref="BpfGrabGate"/> 汇总步骤
+        /// 与前置条件后统一写入，避免网络释放覆盖未激活步骤。
         /// </summary>
         private void ApplyManipulatorOwnership()
         {
@@ -696,16 +738,15 @@ namespace Bpf.Networking
                 return;
             }
 
-            NetworkManager manager = NetworkManager.Singleton;
-            ulong localId = manager != null && manager.IsListening ? manager.LocalClientId : 0;
-
-            bool heldByOther = false;
-            if (BpfObjectStateRegistry.TryGet(id, out BpfObjectState state))
+            if (grabGate == null)
             {
-                heldByOther = state.used && state.ownerClientId != localId;
+                grabGate = BpfGrabGate.For(manipulator);
             }
 
-            manipulator.enabled = !heldByOther;
+            if (grabGate != null)
+            {
+                grabGate.SetGate(this, !networkBlocked);
+            }
         }
     }
 }

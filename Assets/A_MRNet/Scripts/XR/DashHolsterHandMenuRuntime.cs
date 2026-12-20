@@ -30,6 +30,8 @@ namespace App.Runtime.HandMenu
         private const float ControllerVerticalOffset = 0.18f;
 
         private static DashHolsterHandMenuRuntime instance;
+        private static bool calibrationSuppressed;
+        private static bool coopTabSuppressed;
         private InputAction leftPrimaryAction;
         private GameObject activeHolster;
         private bool controllerMenuVisible = true;
@@ -42,7 +44,12 @@ namespace App.Runtime.HandMenu
         private Quaternion sceneLocalRotation;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetStatics() => instance = null;
+        private static void ResetStatics()
+        {
+            instance = null;
+            calibrationSuppressed = false;
+            coopTabSuppressed = false;
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void EnsureRuntime()
@@ -80,11 +87,21 @@ namespace App.Runtime.HandMenu
             if (!IsDashHolsterScene(SceneManager.GetActiveScene().name)) return;
             if (!isConfigured) TryConfigureActiveScene();
             if (activeHolster == null || !isConfigured) return;
+            RefreshVisibility();
+        }
 
-            bool shouldFollowLeftHand = ShouldFollowLeftHand(
+        private void RefreshVisibility()
+        {
+            if (activeHolster == null || !isConfigured) return;
+            bool suppressed = IsSuppressed;
+            float heldSeconds = Time.unscaledTime - leftPrimaryPressedAt;
+            bool shouldFollowLeftHand = !suppressed &&
+                ShouldFollowLeftHand(isLeftPrimaryPressed, heldSeconds);
+            bool shouldBeVisible = ShouldShowHolster(
+                suppressed,
+                controllerMenuVisible,
                 isLeftPrimaryPressed,
-                Time.unscaledTime - leftPrimaryPressedAt);
-            bool shouldBeVisible = controllerMenuVisible || shouldFollowLeftHand;
+                heldSeconds);
             if (isFollowingLeftHand != shouldFollowLeftHand ||
                 activeHolster.activeSelf != shouldBeVisible)
             {
@@ -101,6 +118,8 @@ namespace App.Runtime.HandMenu
             isLeftPrimaryPressed = false;
             isFollowingLeftHand = false;
             hasScenePose = false;
+            calibrationSuppressed = false;
+            coopTabSuppressed = false;
             if (!IsDashHolsterScene(scene.name))
             {
                 DisposeLeftPrimaryAction();
@@ -186,6 +205,35 @@ namespace App.Runtime.HandMenu
         public static bool ShouldFollowLeftHand(bool isPrimaryPressed, float heldSeconds) =>
             isPrimaryPressed && IsLongPress(heldSeconds);
 
+        /// <summary>外部让位条件（校准面板显示中 / 停在多人联机子页）任一成立即强制隐藏。</summary>
+        public static bool IsSuppressed => calibrationSuppressed || coopTabSuppressed;
+
+        public static bool ShouldShowHolster(
+            bool suppressed,
+            bool controllerMenuVisible,
+            bool isPrimaryPressed,
+            float heldSeconds)
+        {
+            if (suppressed) return false;
+            return controllerMenuVisible || ShouldFollowLeftHand(isPrimaryPressed, heldSeconds);
+        }
+
+        /// <summary>房间原点校准面板显隐时调用：显示期间让蓝面板消失，关闭后恢复。</summary>
+        public static void SetCalibrationSuppressed(bool suppressed)
+        {
+            if (calibrationSuppressed == suppressed) return;
+            calibrationSuppressed = suppressed;
+            if (instance != null) instance.RefreshVisibility();
+        }
+
+        /// <summary>主页面子页切换时调用：停在「多人联机」子页时蓝面板直接消失。</summary>
+        public static void SetCoopTabSuppressed(bool suppressed)
+        {
+            if (coopTabSuppressed == suppressed) return;
+            coopTabSuppressed = suppressed;
+            if (instance != null) instance.RefreshVisibility();
+        }
+
         public static bool IsDashHolsterScene(string sceneName) =>
             sceneName == StartupSceneName;
 
@@ -200,6 +248,13 @@ namespace App.Runtime.HandMenu
 
         private void OnLeftPrimaryCanceled(InputAction.CallbackContext context)
         {
+            if (IsSuppressed)
+            {
+                // 被外部隐藏期间忽略左 X 切换，避免恢复时显隐状态打架。
+                isLeftPrimaryPressed = false;
+                return;
+            }
+
             bool wasLongPress = ShouldFollowLeftHand(
                 isLeftPrimaryPressed,
                 Time.unscaledTime - leftPrimaryPressedAt);
@@ -253,7 +308,9 @@ namespace App.Runtime.HandMenu
             if (isConfigured)
             {
                 CaptureScenePose();
-                SetHolsterVisible(controllerMenuVisible, false);
+                SetHolsterVisible(
+                    ShouldShowHolster(IsSuppressed, controllerMenuVisible, false, 0f),
+                    false);
             }
         }
 

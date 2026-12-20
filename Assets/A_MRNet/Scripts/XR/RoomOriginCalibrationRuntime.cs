@@ -801,6 +801,10 @@ namespace App.Runtime.RoomCalibration
                 panelRoot.SetActive(visible);
                 panelRoot.transform.SetAsLastSibling();
             }
+
+            // 校准提示在相机前 1.1m 居中，蓝面板在约 0.5m 更近处会盖住它并先接走射线：
+            // 校准面板显示期间让蓝面板整体消失，关闭后恢复。
+            App.Runtime.HandMenu.DashHolsterHandMenuRuntime.SetCalibrationSuppressed(visible);
         }
 
         private void SetRecalibrationButtonVisible(bool visible)

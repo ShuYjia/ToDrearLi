@@ -105,6 +105,50 @@ public sealed class DashHolsterHandMenuRuntimeTests
         UnityEngine.Object.DestroyImmediate(camera);
     }
 
+    [Test]
+    public void SuppressionHidesHolsterUntilAllReasonsCleared()
+    {
+        Type runtimeType = FindRuntimeType();
+        MethodInfo setCalibration = runtimeType.GetMethod(
+            "SetCalibrationSuppressed", BindingFlags.Public | BindingFlags.Static);
+        MethodInfo setCoopTab = runtimeType.GetMethod(
+            "SetCoopTabSuppressed", BindingFlags.Public | BindingFlags.Static);
+        MethodInfo shouldShow = runtimeType.GetMethod(
+            "ShouldShowHolster", BindingFlags.Public | BindingFlags.Static);
+        PropertyInfo isSuppressed = runtimeType.GetProperty(
+            "IsSuppressed", BindingFlags.Public | BindingFlags.Static);
+        Assert.That(setCalibration, Is.Not.Null);
+        Assert.That(setCoopTab, Is.Not.Null);
+        Assert.That(shouldShow, Is.Not.Null);
+        Assert.That(isSuppressed, Is.Not.Null);
+
+        try
+        {
+            // 校准面板显示：即使 controllerMenuVisible 为真也必须隐藏（长按跟随同样失效）。
+            setCalibration.Invoke(null, new object[] { true });
+            Assert.That((bool)isSuppressed.GetValue(null), Is.True);
+            Assert.That((bool)shouldShow.Invoke(null, new object[] { true, true, false, 0f }), Is.False);
+            Assert.That((bool)shouldShow.Invoke(null, new object[] { true, true, true, 1f }), Is.False);
+
+            // 两个让位条件同时成立时，只解除一个仍保持隐藏。
+            setCoopTab.Invoke(null, new object[] { true });
+            setCalibration.Invoke(null, new object[] { false });
+            Assert.That((bool)isSuppressed.GetValue(null), Is.True);
+            Assert.That((bool)shouldShow.Invoke(null, new object[] { true, true, false, 0f }), Is.False);
+
+            // 全部解除后恢复显示判定。
+            setCoopTab.Invoke(null, new object[] { false });
+            Assert.That((bool)isSuppressed.GetValue(null), Is.False);
+            Assert.That((bool)shouldShow.Invoke(null, new object[] { false, true, false, 0f }), Is.True);
+            Assert.That((bool)shouldShow.Invoke(null, new object[] { false, false, false, 0f }), Is.False);
+        }
+        finally
+        {
+            setCalibration.Invoke(null, new object[] { false });
+            setCoopTab.Invoke(null, new object[] { false });
+        }
+    }
+
     private static Type FindRuntimeType()
     {
         return AppDomain.CurrentDomain.GetAssemblies()
