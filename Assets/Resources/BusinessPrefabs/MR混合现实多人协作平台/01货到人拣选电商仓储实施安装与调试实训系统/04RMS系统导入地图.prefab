@@ -106,16 +106,16 @@ MonoBehaviour:
   m_Enabled: 1
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: cb10e7961ddd11547aa09aba16cdc8ba, type: 3}
-  m_Name:
-  m_EditorClassIdentifier:
+  m_Name: 
+  m_EditorClassIdentifier: 
   datas:
     name: "04RMS\u7CFB\u7EDF\u5BFC\u5165\u5730\u56FE"
     selfDatas: []
     childData:
-    - name: "00\u4ecb\u7ecd\u89c6\u9891"
+    - name: "00\u4ECB\u7ECD\u89C6\u9891"
       selfDatas: []
       childData: []
-    - name: "01\u5f85\u4e1a\u52a1\u8d44\u6599"
+    - name: "01RMS\u7CFB\u7EDF\u5BFC\u5165\u5730\u56FE\u6B65\u9AA4"
       selfDatas: []
       childData: []
   lastPlane: {fileID: 0}
@@ -125,11 +125,11 @@ MonoBehaviour:
   btn_Next: {fileID: 5465296362424202137}
   bag: {fileID: 0}
   node:
-    name:
+    name: 
     data: []
   dataClass:
     sceneData:
-      sceneName:
+      sceneName: 
       userNewCamera: 0
       pos: {x: 0, y: 0, z: 0}
       rot: {x: 0, y: 0, z: 0}

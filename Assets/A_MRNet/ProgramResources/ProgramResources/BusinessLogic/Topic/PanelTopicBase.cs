@@ -176,8 +176,10 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
         }
         //TexCore_EventCenter.Broadcast<string>(TexCore_EventType.显示标题, topicData.hintTexts[stepIndex]);
         if (!isShow) return;
-        KnowledgeManager.Self.SetNode(datas.name);
-        KnowledgeManager.Self.transform.GetChild(0).gameObject.SetActive(true);
+        if (KnowledgeManager.Self != null)
+        {
+            KnowledgeManager.Self.ShowForContext(datas.name);
+        }
     }
     public virtual void OnDisable()
     {

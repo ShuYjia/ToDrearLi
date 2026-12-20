@@ -55,9 +55,9 @@ public class Panel_Operate : PanelTopicBase, IGetData
     private void HideKnowledgePanel()
     {
         KnowledgeManager knowledgeManager = KnowledgeManager.Self;
-        if (knowledgeManager != null && knowledgeManager.transform.childCount > 0)
+        if (knowledgeManager != null)
         {
-            knowledgeManager.transform.GetChild(0).gameObject.SetActive(false);
+            knowledgeManager.HideForContext(datas.name);
         }
     }
     public override void Start()

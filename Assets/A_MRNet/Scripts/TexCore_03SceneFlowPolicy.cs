@@ -27,6 +27,8 @@ using UnityEngine.SceneManagement;
 public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
 {
     private const string M02NodeName = "02服务器系统安装";
+    private const string RmsInstallNodeName = "03RMS软件系统安装";
+    private const string RmsMapEditorNodeName = "04RMS系统导入地图";
     private const string M08NodeName = "08充电桩安装";
     private const string M08UnpackTopicName = "00开箱取出充电桩";
     private const string M08ScrewStepPrefix = "08_00_使用手电钻钻开包装箱螺丝";
@@ -892,10 +894,22 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
             return NextAdvanceMode.ClickNext;
         }
 
+        // RMS 03/04 的步骤操作题完成后先停留在结果页（TexCore_Rms0304ScreenController），
+        // 由屏幕上的“下一步”按钮继续进入下一模块，场景策略不自动切题。
+        if (node.activeChild is Panel_Operate && IsRmsResultPageNode(node.datas.name))
+        {
+            return NextAdvanceMode.None;
+        }
+
         int nextTopicIndex = node.activeChild.datas.GetIndexSelf() + 1;
         return nextTopicIndex < node.datas.childData.Count
             ? NextAdvanceMode.NextTopic
             : NextAdvanceMode.ClickNext;
+    }
+
+    private static bool IsRmsResultPageNode(string nodeName)
+    {
+        return nodeName == RmsInstallNodeName || nodeName == RmsMapEditorNodeName;
     }
 
     /// <summary>

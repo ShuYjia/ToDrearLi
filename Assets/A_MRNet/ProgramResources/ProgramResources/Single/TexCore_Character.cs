@@ -144,7 +144,7 @@ public class TexCore_Character : MonoBehaviour
             }
         }
 
-        if (enableRotCamera && !KnowledgeManager.Self.transform.GetChild(0).gameObject.activeSelf)
+        if (enableRotCamera && !(KnowledgeManager.Self != null && KnowledgeManager.Self.PanelVisible))
         {
             //CameraRotate();
             if (thirdPerson.gameObject.activeSelf)

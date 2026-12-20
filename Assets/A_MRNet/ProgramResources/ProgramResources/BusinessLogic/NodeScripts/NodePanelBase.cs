@@ -50,9 +50,10 @@ public class NodePanelBase : TexCore_PlaneBase
 
         //TexCore_PBSManager.self.OnlyNodeSetActive(datas.name);
         //bag = BagManager.Instance.bagUI.gameObject;
-        KnowledgeManager.Self.SetNode(datas.name);
-
-        KnowledgeManager.Self.transform.GetChild(0).gameObject.SetActive(true);
+        if (KnowledgeManager.Self != null)
+        {
+            KnowledgeManager.Self.ShowForContext(datas.name);
+        }
     }
 
     private static void SetSceneNodeActive(string courseName, string nodeName)

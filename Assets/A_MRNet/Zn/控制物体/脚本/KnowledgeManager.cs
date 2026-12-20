@@ -47,6 +47,59 @@ public class KnowledgeManager : MonoBehaviour
 
     public bool isDestroy = true;
 
+    // 面板根节点；留空时回退到 transform.GetChild(0)（既有场景约定）。
+    public GameObject panelRoot;
+
+    [NonSerialized] private string currentContextName;
+    [NonSerialized] private bool closedForContext;
+
+    public GameObject PanelRoot =>
+        panelRoot != null ? panelRoot :
+        (transform.childCount > 0 ? transform.GetChild(0).gameObject : null);
+
+    public bool PanelVisible => PanelRoot != null && PanelRoot.activeSelf;
+
+    public string CurrentContextName => currentContextName;
+
+    public bool IsClosedForCurrentContext => closedForContext;
+
+    /// <summary>
+    /// 按上下文（节点名或题目名）显示面板。同一上下文被用户关闭后，重复调用保持隐藏；
+    /// 切换到新上下文时按原规则重新显示并刷新内容。
+    /// </summary>
+    public void ShowForContext(string contextName)
+    {
+        if (string.IsNullOrEmpty(contextName)) return;
+        if (closedForContext && currentContextName == contextName) return;
+        currentContextName = contextName;
+        closedForContext = false;
+        SetNode(contextName);
+        SetPanelActive(true);
+    }
+
+    /// <summary>
+    /// 按上下文隐藏面板，并记住“该上下文已关闭”。contextName 为空时只关闭不切换上下文。
+    /// 仅作用于本机 UI，不参与联机同步。
+    /// </summary>
+    public void HideForContext(string contextName = null)
+    {
+        if (!string.IsNullOrEmpty(contextName)) currentContextName = contextName;
+        closedForContext = true;
+        SetPanelActive(false);
+    }
+
+    /// <summary>Close Button 绑定入口：关闭当前上下文的知识库面板。</summary>
+    public void ClosePanel()
+    {
+        HideForContext(currentContextName);
+    }
+
+    private void SetPanelActive(bool active)
+    {
+        GameObject root = PanelRoot;
+        if (root != null && root.activeSelf != active) root.SetActive(active);
+    }
+
     private int currentMatchIndex = 0;
     private readonly List<TMP_Text> matchTexts = new List<TMP_Text>();
     private string lastSearchText = string.Empty;
@@ -320,7 +373,14 @@ public class KnowledgeManager : MonoBehaviour
     {
         foreach (Transform item in trxtRoot)
         {
-            Destroy(item.gameObject);
+            if (Application.isPlaying)
+            {
+                Destroy(item.gameObject);
+            }
+            else
+            {
+                DestroyImmediate(item.gameObject);
+            }
         }
     }
 }
