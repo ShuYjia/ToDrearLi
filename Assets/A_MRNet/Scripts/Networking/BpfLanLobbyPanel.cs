@@ -53,6 +53,11 @@ namespace Bpf.Networking
         // 下方布局允许的最小缩放，再小文字就看不清了。
         private const float MinBelowCanvasWorldScale = CanvasWorldScale * 0.45f;
 
+        // 隐藏主面板后保留在视野右下边缘的“协作”入口尺寸。
+        private const float HandleWidth = 180f;
+        private const float HandleHeight = 64f;
+        private const float HandleEdgeMargin = 0.08f;
+
         private static BpfLanLobbyPanel activePanel;
 
         private BpfNetworkBootstrap bootstrap;
@@ -73,13 +78,24 @@ namespace Bpf.Networking
         private Button createButton;
         private Button startButton;
         private Button calibrateButton;
+        private Button collapseButton;
         private TextMeshProUGUI calibrationHint;
 
         private GameObject canvasRoot;
         private RectTransform canvasRect;
         private RectTransform lobbyAnchor;
+        private Canvas panelCanvas;
+        private TrackedDeviceGraphicRaycaster panelRaycaster;
+        private GameObject handleRoot;
+        private RectTransform handleRect;
+        private Button handleButton;
         private bool compact;
         private bool placedBelow;
+        private bool externalVisible = true;
+        private bool panelRequestedVisible = true;
+        private bool panelShown;
+        private bool handleShown;
+        private BpfSessionPhase lastAppliedPhase = BpfSessionPhase.Offline;
 
         private readonly List<GameObject> roomRows = new List<GameObject>();
         private BpfDiscoveredRoom selectedRoom;
@@ -110,16 +126,19 @@ namespace Bpf.Networking
             return panel;
         }
 
-        /// <summary>显示/隐藏整个面板（MainPage 协同子页切换用）。</summary>
+        /// <summary>显示/隐藏联机 UI（MainPage 协同子页切换用）。</summary>
         public void SetVisible(bool visible)
         {
-            if (canvasRoot != null)
+            externalVisible = visible;
+            if (visible)
             {
-                canvasRoot.SetActive(visible);
-                if (visible)
-                {
-                    RefreshPlacement(immediate: true);
-                }
+                panelRequestedVisible = true;
+            }
+
+            RefreshVisibility();
+            if (visible && panelShown)
+            {
+                RefreshPlacement(immediate: true);
             }
         }
 
@@ -130,7 +149,7 @@ namespace Bpf.Networking
         public void SetLobbyAnchor(RectTransform anchor)
         {
             lobbyAnchor = anchor;
-            if (!compact && canvasRoot != null && canvasRoot.activeSelf)
+            if (!compact && panelShown)
             {
                 RefreshPlacement(immediate: true);
             }
@@ -150,6 +169,7 @@ namespace Bpf.Networking
 
             BuildCanvas();
             BuildUi();
+            BuildHandle();
             EnsureEventSystem();
             ApplySceneMode(SceneManager.GetActiveScene().name);
             ApplyUiLayer(gameObject);
@@ -205,6 +225,12 @@ namespace Bpf.Networking
             if (bootstrap != null)
             {
                 bootstrap.SessionPhaseChanged -= HandleSessionPhaseChanged;
+            }
+
+            if (handleRoot != null)
+            {
+                Destroy(handleRoot);
+                handleRoot = null;
             }
 
             if (activePanel == this)
@@ -264,13 +290,15 @@ namespace Bpf.Networking
 
         /// <summary>
         /// 大厅场景 → 完整面板；业务场景 → 紧凑面板（收起建房/扫描/房间列表，
-        /// 保留状态/校准/离开）。画布常驻所以校准能在业务场景里做。
+        /// 保留状态/校准/收起/离开）。画布常驻所以校准能在业务场景里做。
         /// </summary>
         private void ApplySceneMode(string sceneName)
         {
             bool nextCompact = !string.Equals(sceneName, lobbySceneName, StringComparison.Ordinal);
             if (nextCompact == compact && canvasRect != null)
             {
+                RefreshInteractables();
+                RefreshVisibility();
                 return;
             }
 
@@ -291,25 +319,142 @@ namespace Bpf.Networking
                 titleText.text = compact ? "多人协作（进行中）" : "局域网多人协作";
             }
 
-            if (backButton != null)
+            // 紧凑模式只保留状态/校准/收起/离开房间，开始业务与返回在业务场景无意义，直接隐藏。
+            if (startButton != null)
             {
-                backButton.interactable = !compact
-                    && (bootstrap == null || bootstrap.SessionPhase == BpfSessionPhase.Offline);
+                startButton.gameObject.SetActive(!compact);
             }
 
-            RefreshPlacement(immediate: true);
-            BpfNetLog.Info(LogTag, compact ? "compact_mode" : "lobby_mode",
-                "面板模式切换：" + sceneName);
+            if (backButton != null)
+            {
+                backButton.gameObject.SetActive(!compact);
+            }
+
+            if (collapseButton != null)
+            {
+                collapseButton.gameObject.SetActive(compact);
+            }
 
             // 模式切换后按当前阶段刷新校准区可见性（切场景不会重放阶段事件）
             BpfSessionPhase current = bootstrap != null
                 ? bootstrap.SessionPhase
                 : BpfSessionPhase.Offline;
+            lastAppliedPhase = current;
+            panelRequestedVisible = !compact || current != BpfSessionPhase.Playing;
+
             if (calibrationSection != null)
             {
                 calibrationSection.SetActive(current == BpfSessionPhase.Lobby
                     || current == BpfSessionPhase.Calibrating);
             }
+
+            RefreshInteractables();
+            RefreshVisibility();
+            if (panelShown)
+            {
+                RefreshPlacement(immediate: true);
+            }
+
+            BpfNetLog.Info(LogTag, compact ? "compact_mode" : "lobby_mode",
+                "面板模式切换：" + sceneName);
+        }
+
+        private void RefreshInteractables()
+        {
+            bool inRoom = bootstrap != null && bootstrap.SessionPhase != BpfSessionPhase.Offline;
+            bool isHost = bootstrap != null && bootstrap.NetworkManager != null && bootstrap.NetworkManager.IsHost;
+            if (createButton != null)
+            {
+                createButton.interactable = !inRoom;
+            }
+            if (leaveButton != null)
+            {
+                leaveButton.interactable = inRoom;
+            }
+            if (startButton != null)
+            {
+                startButton.interactable = inRoom && isHost && !compact;
+            }
+            if (calibrateButton != null)
+            {
+                calibrateButton.interactable = inRoom && isHost;
+            }
+            if (backButton != null)
+            {
+                backButton.interactable = !inRoom && !compact;
+            }
+            if (collapseButton != null)
+            {
+                collapseButton.interactable = compact;
+            }
+        }
+
+        /// <summary>
+        /// 主面板与“协作”入口的最终显隐：主面板隐藏时关闭 Canvas 与
+        /// TrackedDeviceGraphicRaycaster，停止渲染和射线拦截；业务场景紧凑模式下
+        /// 改由右下角小型“协作”按钮作为恢复入口。
+        /// </summary>
+        private void RefreshVisibility()
+        {
+            bool shouldShowPanel = externalVisible && panelRequestedVisible;
+            bool shouldShowHandle = externalVisible && compact && !shouldShowPanel;
+
+            if (shouldShowPanel != panelShown)
+            {
+                panelShown = shouldShowPanel;
+                if (panelCanvas != null)
+                {
+                    panelCanvas.enabled = panelShown;
+                }
+                if (panelRaycaster != null)
+                {
+                    panelRaycaster.enabled = panelShown;
+                }
+
+                BpfNetLog.Info(LogTag, "panel_visibility",
+                    panelShown ? "主面板显示" : "主面板隐藏");
+                if (panelShown)
+                {
+                    RefreshPlacement(immediate: true);
+                }
+            }
+
+            if (handleRoot != null && shouldShowHandle != handleShown)
+            {
+                handleShown = shouldShowHandle;
+                handleRoot.SetActive(handleShown);
+                BpfNetLog.Info(LogTag, "handle_visibility",
+                    handleShown ? "协作按钮显示" : "协作按钮隐藏");
+                if (handleShown)
+                {
+                    PlaceHandleInFrontOfUser(immediate: true);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 阶段变化时统一刷新校准区与面板显隐：Playing（协作开始）自动隐藏
+        /// 主面板并显示“协作”入口；回到 Lobby/Calibrating 时恢复主面板。
+        /// </summary>
+        private void ApplyPhaseVisibility(BpfSessionPhase phase)
+        {
+            if (calibrationSection != null)
+            {
+                calibrationSection.SetActive(phase == BpfSessionPhase.Lobby
+                    || phase == BpfSessionPhase.Calibrating);
+            }
+
+            if (phase != lastAppliedPhase)
+            {
+                lastAppliedPhase = phase;
+                if (compact)
+                {
+                    panelRequestedVisible = phase != BpfSessionPhase.Playing;
+                }
+            }
+
+            RefreshInteractables();
+            RefreshVisibility();
         }
 
         // ------------------------------------------------------------ 画布
@@ -321,6 +466,7 @@ namespace Bpf.Networking
             root.localScale = Vector3.one * CanvasWorldScale;
 
             Canvas canvas = gameObject.AddComponent<Canvas>();
+            panelCanvas = canvas;
             canvas.renderMode = RenderMode.WorldSpace;
             // 场景里首页 UI 可能带透明遮罩，同 sortingLayer 下按 order 排序，
             // 默认 0 会被压住：视觉上还能看到面板，射线却先命中遮罩。
@@ -329,6 +475,7 @@ namespace Bpf.Networking
             // XR 指针事件链：TrackedDeviceGraphicRaycaster + 场景里的
             // XRUIInputModule。普通 GraphicRaycaster 收不到 XR 手柄射线。
             TrackedDeviceGraphicRaycaster raycaster = gameObject.AddComponent<TrackedDeviceGraphicRaycaster>();
+            panelRaycaster = raycaster;
 
             canvasRect = root;
             canvasRect.sizeDelta = new Vector2(CanvasWidth, CanvasHeightLobby);
@@ -419,6 +566,7 @@ namespace Bpf.Networking
             startButton = CreateButton(actionRow.transform, "开始业务");
             leaveButton = CreateButton(actionRow.transform, "离开房间");
             backButton = CreateButton(actionRow.transform, "返回");
+            collapseButton = CreateButton(actionRow.transform, "收起");
 
             statusText = CreateLabel("状态", transform, "进入多人页即就绪：建房或扫描加入", 22,
                 TextAlignmentOptions.Left, new Color(0.75f, 0.85f, 1f));
@@ -435,9 +583,57 @@ namespace Bpf.Networking
             joinButton.onClick.AddListener(HandleJoinClicked);
             leaveButton.onClick.AddListener(HandleLeaveClicked);
             backButton.onClick.AddListener(HandleBackClicked);
+            collapseButton.onClick.AddListener(HandleCollapseClicked);
             startButton.onClick.AddListener(HandleStartBusinessClicked);
             calibrateButton.onClick.AddListener(HandleCalibrateClicked);
             startButton.interactable = false;
+        }
+
+        /// <summary>
+        /// 主面板隐藏时显示在视野右下边缘的小型“协作”入口。独立根对象与
+        /// Canvas，避免主面板关闭 Canvas 时把入口一起隐藏。
+        /// </summary>
+        private void BuildHandle()
+        {
+            handleRoot = new GameObject("BpfLobbyHandle", typeof(RectTransform));
+            DontDestroyOnLoad(handleRoot);
+
+            handleRect = (RectTransform)handleRoot.transform;
+            handleRect.sizeDelta = new Vector2(HandleWidth, HandleHeight);
+            handleRoot.transform.localScale = Vector3.one * CanvasWorldScale;
+
+            Canvas canvas = handleRoot.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            canvas.sortingOrder = 101;
+
+            handleRoot.AddComponent<TrackedDeviceGraphicRaycaster>();
+
+            Image image = handleRoot.AddComponent<Image>();
+            image.color = new Color(0.20f, 0.32f, 0.50f, 1f);
+
+            handleButton = handleRoot.AddComponent<Button>();
+            handleButton.targetGraphic = image;
+            handleButton.navigation = new Navigation { mode = Navigation.Mode.None };
+            ColorBlock colors = handleButton.colors;
+            colors.normalColor = new Color(0.20f, 0.32f, 0.50f, 1f);
+            colors.highlightedColor = new Color(0.30f, 0.45f, 0.68f, 1f);
+            colors.pressedColor = new Color(0.14f, 0.22f, 0.36f, 1f);
+            colors.selectedColor = new Color(0.20f, 0.32f, 0.50f, 1f);
+            handleButton.colors = colors;
+            handleButton.onClick.AddListener(HandleHandleClicked);
+
+            TextMeshProUGUI label = CreateLabel("标题", handleRoot.transform, "协作", 24,
+                TextAlignmentOptions.Center, Color.white);
+            RectTransform labelRect = (RectTransform)label.transform;
+            labelRect.anchorMin = Vector2.zero;
+            labelRect.anchorMax = Vector2.one;
+            labelRect.offsetMin = Vector2.zero;
+            labelRect.offsetMax = Vector2.zero;
+            label.raycastTarget = false;
+
+            ApplyUiLayer(handleRoot);
+            handleRoot.SetActive(false);
+            handleShown = false;
         }
 
         // ------------------------------------------------------------ 交互
@@ -497,6 +693,22 @@ namespace Bpf.Networking
             roomService?.LeaveRoom();
         }
 
+        /// <summary>紧凑面板点“收起”：隐藏主面板并显示边缘“协作”入口。</summary>
+        private void HandleCollapseClicked()
+        {
+            panelRequestedVisible = false;
+            RefreshVisibility();
+            BpfNetLog.Info(LogTag, "panel_collapsed", "玩家收起大厅面板");
+        }
+
+        /// <summary>点边缘“协作”按钮：重新显示紧凑面板。</summary>
+        private void HandleHandleClicked()
+        {
+            panelRequestedVisible = true;
+            RefreshVisibility();
+            BpfNetLog.Info(LogTag, "handle_clicked", "玩家打开大厅面板");
+        }
+
         /// <summary>未进房间时点"返回"：回主页面"单人练习"子页，主页面蓝面板随之恢复。</summary>
         private void HandleBackClicked()
         {
@@ -525,6 +737,11 @@ namespace Bpf.Networking
         /// <summary>房主点击"开始业务"：经场景路由走 NGO 场景管理，全员跟进。</summary>
         private void HandleStartBusinessClicked()
         {
+            if (compact)
+            {
+                return;
+            }
+
             if (bootstrap == null)
             {
                 return;
@@ -556,12 +773,8 @@ namespace Bpf.Networking
         private void HandleCalibrationPhase(BpfSessionPhase phase)
         {
             // 校准区在大堂（等房主点开始）和校准中（提示采点）都可见；
-            // 此前方块只在 Calibrating 显示，「开始校准」按钮根本点不到。
-            if (calibrationSection != null)
-            {
-                calibrationSection.SetActive(phase == BpfSessionPhase.Lobby
-                    || phase == BpfSessionPhase.Calibrating);
-            }
+            // 进入 Playing 后由 ApplyPhaseVisibility 自动隐藏整个主面板。
+            ApplyPhaseVisibility(phase);
 
             SetStatus(phase == BpfSessionPhase.Playing
                 ? "校准完成，协作进行中"
@@ -599,18 +812,8 @@ namespace Bpf.Networking
 
         private void HandleSessionPhaseChanged(BpfSessionPhase phase)
         {
-            bool inRoom = phase != BpfSessionPhase.Offline;
-            bool isHost = bootstrap != null && bootstrap.NetworkManager != null && bootstrap.NetworkManager.IsHost;
-            createButton.interactable = !inRoom;
-            leaveButton.interactable = inRoom;
-            // 开始业务只在大堂模式有意义（紧凑模式下人已在业务场景里）
-            startButton.interactable = inRoom && isHost && !compact;
-            calibrateButton.interactable = inRoom && isHost;
-            backButton.interactable = !inRoom && !compact;
-
-            // 校准界面在大堂/校准中显示（数据由 BpfSessionCalibration 驱动）。
-            calibrationSection.SetActive(phase == BpfSessionPhase.Lobby
-                || phase == BpfSessionPhase.Calibrating);
+            // 校准界面在大堂/校准中显示；Playing 后自动隐藏主面板。
+            ApplyPhaseVisibility(phase);
 
             if (phase == BpfSessionPhase.Offline)
             {
@@ -621,6 +824,8 @@ namespace Bpf.Networking
 
         private void Update()
         {
+            UpdatePlacement();
+
             if (discovery == null || roomService == null)
             {
                 return;
@@ -631,8 +836,6 @@ namespace Bpf.Networking
                 nextListRefreshTime = Time.time + ListRefreshInterval;
                 RefreshRoomList();
             }
-
-            UpdatePlacement();
         }
 
         // ------------------------------------------------------------ 房间列表
@@ -895,20 +1098,14 @@ namespace Bpf.Networking
             }
         }
 
-        private void UpdatePlacement()
+        /// <summary>
+        /// 把“协作”入口摆到视野右下边缘（按相机 FOV/aspect 计算，始终落在视口内），
+        /// 默认不占中心视野。
+        /// </summary>
+        private void PlaceHandleInFrontOfUser(bool immediate)
         {
-            if (canvasRoot == null || !canvasRoot.activeSelf)
+            if (handleRoot == null || handleRect == null)
             {
-                return;
-            }
-
-            if (!compact)
-            {
-                // 主页面可能在用户移动时被 Dashboard 重新摆位，面板持续跟住锚点。
-                if (lobbyAnchor != null && lobbyAnchor.gameObject.activeInHierarchy)
-                {
-                    PlaceBesideAnchor(immediate: false);
-                }
                 return;
             }
 
@@ -918,23 +1115,91 @@ namespace Bpf.Networking
                 return;
             }
 
+            handleRoot.transform.localScale = Vector3.one * CanvasWorldScale;
+
             Vector3 forward = cam.transform.forward;
             forward.y = 0f;
-            if (forward.sqrMagnitude > 0.0001f)
+            if (forward.sqrMagnitude < 0.0001f)
             {
-                forward.Normalize();
-                Vector3 target = cam.transform.position + forward * FollowDistance + Vector3.up * FollowHeight;
-                canvasRoot.transform.position = Vector3.Lerp(
-                    canvasRoot.transform.position, target, Time.deltaTime * FollowSpeed);
+                forward = Vector3.forward;
+            }
 
-                Vector3 look = canvasRoot.transform.position - cam.transform.position;
-                look.y = 0f;
-                if (look.sqrMagnitude > 0.0001f)
+            forward.Normalize();
+
+            float halfHeight = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad) * FollowDistance;
+            float halfWidth = halfHeight * Mathf.Max(0.1f, cam.aspect);
+            float handleWorldWidth = HandleWidth * CanvasWorldScale;
+            float handleWorldHeight = HandleHeight * CanvasWorldScale;
+            float x = Mathf.Max(0f, halfWidth - handleWorldWidth * 0.5f - HandleEdgeMargin);
+            float y = -Mathf.Max(0f, halfHeight - handleWorldHeight * 0.5f - HandleEdgeMargin);
+
+            Vector3 target = cam.transform.position
+                + forward * FollowDistance
+                + cam.transform.right * x
+                + Vector3.up * y;
+            Vector3 look = target - cam.transform.position;
+            look.y = 0f;
+            Quaternion targetRotation = look.sqrMagnitude > 0.0001f
+                ? Quaternion.LookRotation(look)
+                : Quaternion.identity;
+
+            if (immediate)
+            {
+                handleRoot.transform.position = target;
+                handleRoot.transform.rotation = targetRotation;
+                return;
+            }
+
+            handleRoot.transform.position = Vector3.Lerp(
+                handleRoot.transform.position, target, Time.deltaTime * FollowSpeed);
+            handleRoot.transform.rotation = Quaternion.Slerp(
+                handleRoot.transform.rotation, targetRotation, Time.deltaTime * FollowSpeed);
+        }
+
+        private void UpdatePlacement()
+        {
+            if (panelShown)
+            {
+                if (!compact)
                 {
-                    canvasRoot.transform.rotation = Quaternion.Slerp(
-                        canvasRoot.transform.rotation, Quaternion.LookRotation(look),
-                        Time.deltaTime * FollowSpeed);
+                    // 主页面可能在用户移动时被 Dashboard 重新摆位，面板持续跟住锚点。
+                    if (lobbyAnchor != null && lobbyAnchor.gameObject.activeInHierarchy)
+                    {
+                        PlaceBesideAnchor(immediate: false);
+                    }
+                    return;
                 }
+
+                Camera cam = Camera.main;
+                if (cam == null)
+                {
+                    return;
+                }
+
+                Vector3 forward = cam.transform.forward;
+                forward.y = 0f;
+                if (forward.sqrMagnitude > 0.0001f)
+                {
+                    forward.Normalize();
+                    Vector3 target = cam.transform.position + forward * FollowDistance + Vector3.up * FollowHeight;
+                    canvasRoot.transform.position = Vector3.Lerp(
+                        canvasRoot.transform.position, target, Time.deltaTime * FollowSpeed);
+
+                    Vector3 look = canvasRoot.transform.position - cam.transform.position;
+                    look.y = 0f;
+                    if (look.sqrMagnitude > 0.0001f)
+                    {
+                        canvasRoot.transform.rotation = Quaternion.Slerp(
+                            canvasRoot.transform.rotation, Quaternion.LookRotation(look),
+                            Time.deltaTime * FollowSpeed);
+                    }
+                }
+                return;
+            }
+
+            if (handleShown)
+            {
+                PlaceHandleInFrontOfUser(immediate: false);
             }
         }
 

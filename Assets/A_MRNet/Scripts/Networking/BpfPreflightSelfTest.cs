@@ -4,6 +4,7 @@ using MixedReality.Toolkit.SpatialManipulation;
 using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace Bpf.Networking
 {
@@ -29,7 +30,7 @@ namespace Bpf.Networking
     ///   P8  断线释放 + Manipulator 归还（阶段 4 G6）
     ///   P9  晚加入抓取物快照（阶段 4 G7）
     ///   P10 非 Playing 点击被拦（阶段 3）
-    ///   P11 面板紧凑模式 + 校准区可见性（阶段 5 UI）
+    ///   P11 面板紧凑模式 + 校准区可见性 + Playing 自动隐藏/协作入口恢复（阶段 5 UI）
     ///   P12 离开清理：占用表/监听/会话根（阶段 3 X）
     /// </summary>
     [DisallowMultipleComponent]
@@ -244,6 +245,43 @@ namespace Bpf.Networking
             Check("P11c Playing 后校准区收起",
                 calSection != null && !calSection.gameObject.activeSelf,
                 calSection != null ? calSection.gameObject.activeSelf.ToString() : "missing");
+
+            Canvas panelCanvas = panel.GetComponent<Canvas>();
+            GameObject handle = GameObject.Find("BpfLobbyHandle");
+            Check("P11d Playing 后主面板隐藏并显示协作入口",
+                panelCanvas != null && !panelCanvas.enabled
+                && handle != null && handle.activeSelf,
+                "canvas=" + (panelCanvas != null ? panelCanvas.enabled.ToString() : "missing")
+                + " handle=" + (handle != null ? handle.activeSelf.ToString() : "missing"));
+
+            Button handleButton = handle != null ? handle.GetComponent<Button>() : null;
+            if (handleButton != null)
+            {
+                handleButton.onClick.Invoke();
+            }
+
+            yield return null;
+            Transform collapse = panel.transform.Find("动作行/收起");
+            Check("P11e 点协作后重新显示面板并隐藏入口",
+                panelCanvas != null && panelCanvas.enabled
+                && handle != null && !handle.activeSelf
+                && collapse != null,
+                "canvas=" + (panelCanvas != null ? panelCanvas.enabled.ToString() : "missing")
+                + " handle=" + (handle != null ? handle.activeSelf.ToString() : "missing")
+                + " collapse=" + (collapse != null ? "found" : "missing"));
+
+            Button collapseButton = collapse != null ? collapse.GetComponent<Button>() : null;
+            if (collapseButton != null)
+            {
+                collapseButton.onClick.Invoke();
+            }
+
+            yield return null;
+            Check("P11f 点收起后再次隐藏面板并恢复协作入口",
+                panelCanvas != null && !panelCanvas.enabled
+                && handle != null && handle.activeSelf,
+                "canvas=" + (panelCanvas != null ? panelCanvas.enabled.ToString() : "missing")
+                + " handle=" + (handle != null ? handle.activeSelf.ToString() : "missing"));
 
             // ---------------------------------------------------------- P12 离开
             root.RoomService.LeaveRoom();
