@@ -887,6 +887,12 @@ namespace MRAdaptiveTraining
             teacherReviewPending = true;
             decisionDispatched = true;
             ActionError = message;
+            if (bootstrap != null)
+            {
+                bootstrap.SetTrainingGateLocked(true);
+                if (bootstrap.CompletionStep != null) bootstrap.CompletionStep.SetHoldForTraining(true);
+            }
+
             uiDirty = true;
             RefreshUiIfPlaying();
         }

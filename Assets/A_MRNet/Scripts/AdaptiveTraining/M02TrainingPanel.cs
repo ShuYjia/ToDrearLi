@@ -105,12 +105,6 @@ namespace MRAdaptiveTraining
             background.color = new Color(0.06f, 0.07f, 0.10f, 0.94f);
             background.raycastTarget = false;
 
-            if (Application.platform == RuntimePlatform.Android &&
-                FindObjectOfType<TexCore_AndroidTouchScreenKeyboardBridge>() == null)
-            {
-                gameObject.AddComponent<TexCore_AndroidTouchScreenKeyboardBridge>();
-            }
-
             startPanel = BuildStartPanel();
             resultPanel = BuildResultPanel();
             recordsPanel = BuildRecordsPanel();
@@ -611,7 +605,6 @@ namespace MRAdaptiveTraining
             field.textComponent = text;
             field.placeholder = hint;
             field.text = initial ?? string.Empty;
-            go.AddComponent<TexCore_InputFieldBridge>();
             return field;
         }
 
