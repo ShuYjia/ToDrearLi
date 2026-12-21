@@ -113,7 +113,8 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
     private TexCore_ClickObjectStep ipGuidance;
     private readonly List<List<TexCore_ClickObjectStep>> ipPageGuidances =
         new List<List<TexCore_ClickObjectStep>>();
-    private TexCore_ClickObjectStep completionStep;
+    private TexCore_M02TrainingCompletionStep completionStep;
+    private TexCore_ClickObjectStep completionGuidance;
     private readonly List<TexCore_InteracterBase> installReporters = new List<TexCore_InteracterBase>();
     private GameObject usbBackpackPanel;
     private bool configured;
@@ -137,7 +138,43 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
     private bool eventsRegistered;
     private bool delayedConfigureScheduled;
     private int deferredConfigureRetries;
+    private bool trainingGateLocked;
     private const int MaxDeferredConfigureRetries = 40;
+
+    public bool IsTrainingGateLocked => trainingGateLocked;
+    public bool IsConfigured => configured;
+    public TexCore_OrderedPlacementStep UsbStep => usbStep;
+    public IReadOnlyList<TexCore_InteracterBase> InstallReporters => installReporters;
+    public TexCore_M02IpConfigurationStep IpStep => ipStep;
+    public TexCore_M02TrainingCompletionStep CompletionStep => completionStep;
+    public int RequiredStepCount => 1 + InstallPages.Length + 1 + 1;
+
+    /// <summary>All M02 runtime bindings resolved: U盘、27 个安装步骤、IP 配置、完成步骤。</summary>
+    public bool HasCompleteBindings =>
+        configured && usbStep != null && installReporters != null &&
+        installReporters.Count == InstallPages.Length &&
+        installReporters.All(reporter => reporter != null) &&
+        ipStep != null && completionStep != null;
+
+    /// <summary>
+    /// True only when every required M02 action (U盘、27 个安装步骤、IP 配置、END 完成步骤)
+    /// was completed by the user in this attempt. Flow order alone is never trusted.
+    /// </summary>
+    public bool AllRequiredStepsCompletedByUser
+    {
+        get
+        {
+            if (!HasCompleteBindings) return false;
+            if (!usbStep.WasCompletedByUser) return false;
+            for (int index = 0; index < installReporters.Count; index++)
+            {
+                ITexCoreUserCompletionStatus status = installReporters[index] as ITexCoreUserCompletionStatus;
+                if (status == null || !status.WasCompletedByUser) return false;
+            }
+
+            return ipStep.WasCompletedByUser && completionStep.WasCompletedByUser;
+        }
+    }
 
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -769,10 +806,12 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
         }
 
         close.gameObject.name = "M02_Complete_Close";
-        completionStep = close.GetComponent<TexCore_ClickObjectStep>() ??
-                         close.gameObject.AddComponent<TexCore_ClickObjectStep>();
-        completionStep.Configure(false, true, false, false);
-        completionStep.ConfigureSource(close.gameObject);
+        // 引导高亮仍由 guidance-only 报告器绘制；真正的完成由训练门控步骤持有，
+        // 使单机训练在结果保存并执行安排前不会自动推进到下一模块。
+        completionGuidance = AttachGuidance(close);
+        completionStep = close.GetComponent<TexCore_M02TrainingCompletionStep>() ??
+                         close.gameObject.AddComponent<TexCore_M02TrainingCompletionStep>();
+        completionStep.Configure(close, completionGuidance);
         BindStep(CompletionTopic, 0, close.gameObject, completionStep);
     }
 
@@ -819,6 +858,24 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
         // the live topic so the authored Panel_Operate cannot still compare
         // the player's UPan click against its legacy "确定" task.
         ApplyRuntimeTopicTasks(topic, topicName);
+
+        if (trainingGateLocked)
+        {
+            // 学生编号提交前（或训练重练清理期间）不展示 M02 交互页面、
+            // U盘与背包入口，避免绕过训练会话直接操作必要步骤。
+            cachedM02Topic = topic;
+            presentedM02Node = activeNode;
+            presentedM02Topic = topic;
+            presentedTopicStepIndex = topicStepIndex;
+            hasPresentedPresentation = true;
+            if (nodeRoot != null && nodeRoot.gameObject.activeSelf) nodeRoot.gameObject.SetActive(false);
+            if (usbBackpackPanel != null && usbBackpackPanel.activeSelf) usbBackpackPanel.SetActive(false);
+            HideOriginalPages();
+            if (usb != null && usb.gameObject.activeSelf) usb.gameObject.SetActive(false);
+            usbSummoned = false;
+            lastTopicName = string.Empty;
+            return;
+        }
 
         if (hasPresentedPresentation && activeNode == presentedM02Node && topic == presentedM02Topic &&
             topicStepIndex == presentedTopicStepIndex &&
@@ -938,6 +995,7 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
 
     private void SummonUsbFromBackpack()
     {
+        if (trainingGateLocked) return;
         PanelTopicBase topic = FindActiveM02Topic();
         if (topic == null || topic.datas == null || topic.datas.name != UsbTopic || topic.stepIndex != 0)
         {
@@ -958,6 +1016,7 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
 
     private void AdvanceIpPage()
     {
+        if (trainingGateLocked) return;
         PanelTopicBase topic = FindActiveM02Topic();
         if (topic == null || topic.datas == null || topic.datas.name != IpTopic) return;
         ipPageIndex = Mathf.Min(ipPageIndex + 1, IpPages.Length - 1);
@@ -1394,6 +1453,7 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
         if (button == null) return 0;
 
         int count = button.GetComponents<TexCore_M02InputValidationStep>().Length;
+        count += button.GetComponents<TexCore_M02TrainingCompletionStep>().Length;
         foreach (TexCore_ClickObjectStep step in button.GetComponents<TexCore_ClickObjectStep>())
         {
             if (step != null && step.CompletesStep) count++;
@@ -1423,6 +1483,293 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
         }
 
         return counts.Count(entry => entry.Value > 1);
+    }
+
+    /// <summary>
+    /// 训练开始前锁定 M02 展示与交互，学生编号提交成功后再解锁。
+    /// 只影响 M02 自身的模型、页面、U盘与背包面板，不改动其它模块。
+    /// </summary>
+    public void SetTrainingGateLocked(bool locked)
+    {
+        if (trainingGateLocked == locked) return;
+        trainingGateLocked = locked;
+        if (!configured) return;
+        // 强制下一次刷新重新计算展示状态，避免早退分支跳过解锁后的恢复。
+        presentedM02Node = null;
+        presentedM02Topic = null;
+        presentedTopicStepIndex = -1;
+        hasPresentedPresentation = false;
+        presentationDirty = true;
+        RefreshPresentation();
+        presentationDirty = false;
+    }
+
+    /// <summary>
+    /// 显式完整重置整段 M02：活动题目/步骤索引、27 个安装步骤与完成标记、
+    /// U盘位置与显隐、IP 页面与输入值、END 完成步骤。全部验证干净后返回 true；
+    /// 任一步骤失败返回 false，调用方不得继续自动重练。
+    /// </summary>
+    public bool TryResetForTrainingAttempt(out string error)
+    {
+        error = null;
+        if (!configured || usbStep == null || installReporters == null ||
+            installReporters.Count != InstallPages.Length || ipStep == null || completionStep == null)
+        {
+            error = "M02 训练绑定不完整，无法执行完整重置。";
+            return false;
+        }
+
+        NodePanelBase node = FindActiveM02Node();
+        if (node == null || node.datas == null || node.datas.childData == null || node.datas.childData.Count == 0)
+        {
+            error = "M02 服务器系统安装模块当前未激活或缺少题目列表。";
+            return false;
+        }
+
+        try
+        {
+            ResetStepReporters();
+            ResetPresentationState(node);
+            string firstTopic = node.datas.childData[0].name;
+            node.LoadChild(firstTopic);
+            if (node.activeChild == null || node.activeChild.datas == null)
+            {
+                error = "重置活动题目失败：首题未加载。";
+                return false;
+            }
+
+            if (node.activeChild.datas.name != firstTopic)
+            {
+                error = $"重置后活动题目不是首题“{firstTopic}”。";
+                return false;
+            }
+
+            ResetTopicState(node.activeChild);
+            node.activeChild.stepIndex = 0;
+            node.activeChild.isSubmit = false;
+            lastTopicName = string.Empty;
+            ipPageIndex = 0;
+            visiblePageName = null;
+            usbSummoned = false;
+            presentedM02Node = null;
+            presentedM02Topic = null;
+            presentedTopicStepIndex = -1;
+            hasPresentedPresentation = false;
+            if (usbBackpackPanel != null) usbBackpackPanel.SetActive(false);
+            if (usb != null && usb.gameObject.activeSelf) usb.gameObject.SetActive(false);
+            RefreshPresentation();
+            presentationDirty = false;
+        }
+        catch (System.Exception exception)
+        {
+            error = "重置 M02 状态时发生异常：" + exception.Message;
+            return false;
+        }
+
+        if (!VerifyResetCleanState(node, out string verifyError))
+        {
+            error = verifyError;
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 训练判定允许继续后，把已经完成的 END 步骤交回原有 TexCore 流程。
+    /// 这里再次核对必要步骤与活动题目，防止未完成必要步骤时被绕过继续。
+    /// </summary>
+    public bool TryContinueAfterTrainingCompletion(out string error)
+    {
+        error = null;
+        NodePanelBase node = FindActiveM02Node();
+        if (node == null || node.activeChild == null || node.activeChild.datas == null ||
+            node.activeChild.datas.name != CompletionTopic)
+        {
+            error = "M02 当前不在“完成整个模块”题目，无法执行继续。";
+            return false;
+        }
+
+        if (!AllRequiredStepsCompletedByUser)
+        {
+            error = "M02 必要步骤尚未全部完成，禁止进入后续教学。";
+            return false;
+        }
+
+        if (completionStep == null || !completionStep.CanContinueOriginalFlow)
+        {
+            error = "M02 完成步骤尚未由学生确认完成，无法继续。";
+            return false;
+        }
+
+        completionStep.ContinueOriginalFlow();
+        return true;
+    }
+
+    private void ResetStepReporters()
+    {
+        if (usbStep != null) usbStep.ResetForTrainingAttempt();
+        if (usb != null && usb.gameObject.activeSelf) usb.gameObject.SetActive(false);
+        for (int index = 0; index < installReporters.Count; index++)
+        {
+            TexCore_InteracterBase reporter = installReporters[index];
+            if (reporter == null) continue;
+            if (reporter is TexCore_M02InputValidationStep inputStep)
+            {
+                inputStep.ResetForNewAttempt();
+            }
+            else if (reporter is TexCore_M02TrainingCompletionStep completionReporter)
+            {
+                completionReporter.ResetForTrainingAttempt();
+            }
+            else
+            {
+                reporter.SetState(FinishState.未完成);
+            }
+        }
+
+        if (ipStep != null) ipStep.ResetForNewAttempt();
+        if (completionStep != null) completionStep.ResetForTrainingAttempt();
+    }
+
+    private void ResetPresentationState(NodePanelBase node)
+    {
+        ipPageIndex = 0;
+        visiblePageName = null;
+        usbSummoned = false;
+        lastTopicName = string.Empty;
+        cachedM02Topic = null;
+        if (uiRoot != null) uiRoot.gameObject.SetActive(false);
+        if (usbBackpackPanel != null) usbBackpackPanel.SetActive(false);
+        if (ipGuidance != null) HideGuide(ipGuidance);
+        for (int pageIndex = 0; pageIndex < ipPageGuidances.Count; pageIndex++)
+        {
+            List<TexCore_ClickObjectStep> guides = ipPageGuidances[pageIndex];
+            if (guides == null) continue;
+            for (int guideIndex = 0; guideIndex < guides.Count; guideIndex++)
+            {
+                if (guides[guideIndex] != null) HideGuide(guides[guideIndex]);
+            }
+        }
+
+        if (node.childTopics != null)
+        {
+            for (int index = 0; index < node.childTopics.Count; index++)
+            {
+                ResetTopicState(node.childTopics[index]);
+            }
+        }
+
+        if (node.activeChild != null) ResetTopicState(node.activeChild);
+    }
+
+    private static void ResetTopicState(PanelTopicBase topic)
+    {
+        if (topic == null) return;
+        topic.stepIndex = 0;
+        topic.haveScore = 0;
+        topic.errorNum = 0;
+        topic.trigger = false;
+        topic.isSubmit = false;
+        topic.operater = null;
+        if (topic.steps != null) topic.steps.Clear();
+    }
+
+    private bool VerifyResetCleanState(NodePanelBase node, out string error)
+    {
+        error = null;
+        if (node.activeChild == null || node.activeChild.datas == null)
+        {
+            error = "重置校验失败：缺少活动题目。";
+            return false;
+        }
+
+        string firstTopic = node.datas.childData[0].name;
+        if (node.activeChild.datas.name != firstTopic || node.activeChild.stepIndex != 0 ||
+            node.activeChild.isSubmit || (node.activeChild.steps != null && node.activeChild.steps.Count != 0))
+        {
+            error = "重置校验失败：题目或步骤索引未清空。";
+            return false;
+        }
+
+        if (usbStep == null || usbStep.WasCompletedByUser || usbStep.state != FinishState.未完成)
+        {
+            error = "重置校验失败：U盘步骤完成标记未清空。";
+            return false;
+        }
+
+        if (usb != null && usb.gameObject.activeSelf)
+        {
+            error = "重置校验失败：U盘未恢复隐藏。";
+            return false;
+        }
+
+        if (installReporters == null || installReporters.Count != InstallPages.Length)
+        {
+            error = "重置校验失败：27 个安装步骤绑定不完整。";
+            return false;
+        }
+
+        for (int index = 0; index < installReporters.Count; index++)
+        {
+            TexCore_InteracterBase reporter = installReporters[index];
+            if (reporter == null)
+            {
+                error = $"重置校验失败：安装步骤 {index + 1} 缺失。";
+                return false;
+            }
+
+            if (reporter.state != FinishState.未完成)
+            {
+                error = $"重置校验失败：安装步骤 {index + 1} 未恢复未完成状态。";
+                return false;
+            }
+
+            ITexCoreUserCompletionStatus status = reporter as ITexCoreUserCompletionStatus;
+            if (status != null && status.WasCompletedByUser)
+            {
+                error = $"重置校验失败：安装步骤 {index + 1} 完成标记未清空。";
+                return false;
+            }
+
+            TexCore_M02InputValidationStep inputStep = reporter as TexCore_M02InputValidationStep;
+            if (inputStep != null)
+            {
+                if (!inputStep.InputValuesAreEmpty)
+                {
+                    error = $"重置校验失败：安装步骤 {index + 1} 输入值未清空。";
+                    return false;
+                }
+
+                if (inputStep.HasVisibleMessage || !string.IsNullOrEmpty(inputStep.ValidationMessage))
+                {
+                    error = $"重置校验失败：安装步骤 {index + 1} 校验提示未清空。";
+                    return false;
+                }
+            }
+        }
+
+        if (ipStep == null || ipStep.WasCompletedByUser || ipStep.state != FinishState.未完成 ||
+            !ipStep.InputValuesAreEmpty || ipPageIndex != 0)
+        {
+            error = "重置校验失败：IP 配置步骤状态或输入值未清空。";
+            return false;
+        }
+
+        if (completionStep == null || completionStep.WasCompletedByUser ||
+            completionStep.state != FinishState.未完成)
+        {
+            error = "重置校验失败：完成步骤标记未清空。";
+            return false;
+        }
+
+        if (usbBackpackPanel != null && usbBackpackPanel.activeSelf)
+        {
+            error = "重置校验失败：U盘背包面板未关闭。";
+            return false;
+        }
+
+        return true;
     }
 
     private void WarnOnce(string message)

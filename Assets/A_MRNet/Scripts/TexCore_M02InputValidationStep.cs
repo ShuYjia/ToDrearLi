@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using Bpf.Diagnostics;
+using MRAdaptiveTraining;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
 using UnityEngine.UI;
@@ -54,6 +56,46 @@ public sealed class TexCore_M02InputValidationStep : TexCore_InteracterBase, ITe
 
     public bool HasVisibleMessage =>
         messageLabel != null && messageLabel.gameObject.activeSelf && !string.IsNullOrEmpty(messageLabel.text);
+
+    /// <summary>每次校验拒绝只触发一次，供训练适配层记录一个逻辑错误。</summary>
+    public event Action<string> ValidationRejected;
+
+    /// <summary>True when every bound field is empty; used to verify a clean reset.</summary>
+    public bool InputValuesAreEmpty
+    {
+        get
+        {
+            if (inputFields == null) return true;
+            for (int index = 0; index < inputFields.Length; index++)
+            {
+                InputField field = inputFields[index];
+                if (field != null && !string.IsNullOrEmpty(field.text)) return false;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Clears the step completion flags, message and typed values for a new
+    /// M02 training attempt without touching the authored page layout.
+    /// </summary>
+    public void ResetForNewAttempt()
+    {
+        SetState(FinishState.未完成);
+        if (inputFields != null)
+        {
+            for (int index = 0; index < inputFields.Length; index++)
+            {
+                InputField field = inputFields[index];
+                if (field != null) field.text = string.Empty;
+            }
+        }
+
+        ClearMessage();
+        ApplyButtonState();
+        HideGuidance();
+    }
 
     public void Configure(
         PressableButton submitButton,
@@ -180,6 +222,7 @@ public sealed class TexCore_M02InputValidationStep : TexCore_InteracterBase, ITe
             // The page, the typed text and the highlight all stay in place.
             ShowValidationMessage(error);
             RefreshGuidance();
+            ValidationRejected?.Invoke(M02TrainingErrorCodes.FromInputValidation(mode, error));
             return;
         }
 
