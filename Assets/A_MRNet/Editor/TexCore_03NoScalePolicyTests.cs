@@ -16,7 +16,8 @@ using UnityEngine.SceneManagement;
 public sealed class TexCore_03NoScalePolicyTests
 {
     private const string BusinessScenePath = "Assets/A_MRNet/Sence/03SingleplayerScene.unity";
-    private const string ScaleCapablePrefabPath = "Assets/Resources/TopicPrefabs/视频题.prefab";
+    private const string ScaleCapablePrefabPath =
+        "Assets/APP/MRTKSamples/Prefabs/ObjectManipulator/CoffeeCupObjectManipulator.prefab";
     private const string ProbeSourceScenePath =
         "Assets/APP/MRTKSamples/Scenes/EmptyScene/SampleEmptyMRTKScene.unity";
     private const string ProbeFolder = "Assets/__TexCore03NoScalePolicyProbe";
@@ -25,14 +26,15 @@ public sealed class TexCore_03NoScalePolicyTests
 
     /// <summary>
     /// 03 场景当前合法的操纵权限分布，改动场景后需要同步更新。
-    /// 147 = 场景序列化的 145 个 ObjectManipulator + 2 个 TexCore_M10RackCarrier
-    /// 预制体实例各 1 个（10货架入场 与 临时 11流程测试）。
-    /// 145 个里有 11 个来自临时 11流程测试 复制进来的 09 机器人与 10 机器人；
+    /// 143 = 场景序列化的 141 个 ObjectManipulator + 2 个 TexCore_M10RackCarrier
+    /// 预制体实例各 1 个（10货架入场 与 临时 11流程测试）再减去已清理的 4 个 UI 面板操作组件
+    /// （知识库 BackPlate、Tips Canvas/Canvas、积分购买 buy/yes ×2）。
+    /// 143 个里有 11 个来自临时 11流程测试 复制进来的 09 机器人与 10 机器人；
     /// 这两个机器人只允许水平平移，所以旋转计数比它们仍可旋转时少 1。
     /// </summary>
-    private const int ExpectedManipulatorCount = 147;
-    private const int ExpectedMoveCount = 145;
-    private const int ExpectedRotateCount = 91;
+    private const int ExpectedManipulatorCount = 143;
+    private const int ExpectedMoveCount = 141;
+    private const int ExpectedRotateCount = 87;
 
     private Scene probeScene;
     private Scene otherProbeScene;

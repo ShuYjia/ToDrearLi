@@ -103,6 +103,14 @@ namespace Bpf.Networking
                 ? settings.businessSceneName
                 : TexCore_LoadScene.BusinessSceneName;
 
+            Scene activeScene = SceneManager.GetActiveScene();
+            if (activeScene.IsValid() && (activeScene.name == target || activeScene.path == target))
+            {
+                BpfNetLog.Info(LogTag, "start_skipped_already_in_scene",
+                    "已在目标业务场景，忽略重复开始：" + target);
+                return;
+            }
+
             if (boot.NetworkManager.SceneManager != null)
             {
                 BpfNetLog.Info(LogTag, "host_start_business", "Host 开始业务场景：" + target);

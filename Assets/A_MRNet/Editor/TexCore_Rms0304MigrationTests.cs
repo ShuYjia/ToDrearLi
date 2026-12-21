@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using MixedReality.Toolkit.SpatialManipulation;
 using MixedReality.Toolkit.UX;
 using NUnit.Framework;
+using TMPro;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -115,7 +117,69 @@ public sealed class TexCore_Rms0304MigrationTests
             Assert.That(texts.Any(text => text.Contains("DictationSubsystem")), Is.False,
                 "知识库不得保留 MRTK3 DictationSubsystem 示例正文。");
             Assert.That(nodes, Is.Empty, "当前业务资源没有权威知识正文，示例数据已全部删除。");
+
+            Assert.That(knowledge.headText, Is.Not.Null, "知识库缺少标题 TMP 组件。");
+            Assert.That(knowledge.headText.text, Is.Empty, "知识库标题不得残留 Dictation 示例标题。");
+            TMP_Text bodyText = knowledge.trxtRoot != null ? knowledge.trxtRoot.GetComponent<TMP_Text>() : null;
+            Assert.That(bodyText, Is.Not.Null, "知识库正文根节点缺少 TMP 组件。");
+            Assert.That(bodyText.text, Is.Empty, "知识库正文根节点不得残留 MRTK3 英文示例正文。");
         });
+    }
+
+    [Test]
+    public void UiObjectsUnderCanvas_HaveNoManipulationComponents()
+    {
+        WithScene(scene =>
+        {
+            foreach (GameObject root in scene.GetRootGameObjects())
+            {
+                AssertUiHierarchyIsStatic(root.transform, "03SingleplayerScene");
+            }
+        });
+
+        string[] roots = { "Assets/Resources/BusinessPrefabs", "Assets/Resources/TopicPrefabs" };
+        foreach (string rootDir in roots)
+        {
+            if (!AssetDatabase.IsValidFolder(rootDir))
+            {
+                continue;
+            }
+
+            foreach (string guid in AssetDatabase.FindAssets("t:Prefab", new[] { rootDir }))
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guid);
+                GameObject prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                Assert.That(prefab, Is.Not.Null, "无法加载 Prefab: " + path);
+                AssertUiHierarchyIsStatic(prefab.transform, path);
+            }
+        }
+    }
+
+    private static void AssertUiHierarchyIsStatic(Transform root, string label)
+    {
+        foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
+        {
+            if (t.GetComponentInParent<Canvas>(true) == null)
+            {
+                continue;
+            }
+
+            GameObject go = t.gameObject;
+            string location = label + "/" + go.name;
+            Assert.That(go.GetComponent<ObjectManipulator>(), Is.Null,
+                location + " 位于 Canvas 层级内，不得挂 ObjectManipulator。");
+            Assert.That(go.GetComponent<BoundsControl>(), Is.Null,
+                location + " 位于 Canvas 层级内，不得挂 BoundsControl。");
+            Assert.That(go.GetComponent<ConstraintManager>(), Is.Null,
+                location + " 位于 Canvas 层级内，不得挂 ConstraintManager。");
+            Assert.That(go.GetComponent<MinMaxScaleConstraint>(), Is.Null,
+                location + " 位于 Canvas 层级内，不得挂 MinMaxScaleConstraint。");
+            if (go.name.Contains("BackPlate") || go.name.Contains("Backplate"))
+            {
+                Assert.That(go.GetComponent<Collider>(), Is.Null,
+                    location + " 为 UI 背景板，不得保留碰撞体。");
+            }
+        }
     }
 
     [Test]

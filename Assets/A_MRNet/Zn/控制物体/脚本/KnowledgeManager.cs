@@ -70,9 +70,24 @@ public class KnowledgeManager : MonoBehaviour
     public void ShowForContext(string contextName)
     {
         if (string.IsNullOrEmpty(contextName)) return;
-        if (closedForContext && currentContextName == contextName) return;
+        if (closedForContext && currentContextName == contextName)
+        {
+            SetPanelActive(false);
+            return;
+        }
         currentContextName = contextName;
         closedForContext = false;
+
+        Node node = FindNodeName(contextName);
+        if (node == null || node.data == null || node.data.Count == 0)
+        {
+            ClearChildren();
+            SetPanelActive(false);
+            BpfLog.Info(BpfLogCategory.TexCore, "knowledge_manager.hidden_no_data",
+                "知识库无数据，保持隐藏：" + contextName);
+            return;
+        }
+
         SetNode(contextName);
         SetPanelActive(true);
     }
@@ -91,6 +106,8 @@ public class KnowledgeManager : MonoBehaviour
     /// <summary>Close Button 绑定入口：关闭当前上下文的知识库面板。</summary>
     public void ClosePanel()
     {
+        BpfLog.Info(BpfLogCategory.TexCore, "knowledge_manager.close_panel",
+            "关闭知识库面板：" + currentContextName);
         HideForContext(currentContextName);
     }
 
@@ -107,13 +124,16 @@ public class KnowledgeManager : MonoBehaviour
 
     public void SetNode(string name, Node node)
     {
-        headText.text = name;
+        if (headText != null && !string.IsNullOrEmpty(name))
+        {
+            headText.text = name;
+        }
         if (isDestroy)
         {
             ClearChildren();
         }
 
-        if (node != null)
+        if (node != null && node.data != null)
         {
             activeNode = node;
             GetData(node.data, trxtRoot);
@@ -122,17 +142,22 @@ public class KnowledgeManager : MonoBehaviour
 
     public void SetNode(string name)
     {
-        headText.text = name.Length > 2 ? name.Substring(2) : name;
         if (isDestroy)
         {
             ClearChildren();
         }
 
         activeNode = FindNodeName(name);
-        if (activeNode != null)
+        if (activeNode == null || activeNode.data == null || activeNode.data.Count == 0)
         {
-            GetData(activeNode.data, trxtRoot);
+            return;
         }
+
+        if (headText != null)
+        {
+            headText.text = name.Length > 2 ? name.Substring(2) : name;
+        }
+        GetData(activeNode.data, trxtRoot);
     }
 
     public void Recover()
@@ -162,9 +187,14 @@ public class KnowledgeManager : MonoBehaviour
 
     public Node FindNodeName(string name)
     {
+        if (knowledges == null)
+        {
+            return null;
+        }
+
         foreach (Node item in knowledges)
         {
-            if (item.name == name)
+            if (item != null && item.name == name)
             {
                 return item;
             }
@@ -371,6 +401,17 @@ public class KnowledgeManager : MonoBehaviour
 
     private void ClearChildren()
     {
+        if (trxtRoot == null)
+        {
+            return;
+        }
+
+        TMP_Text rootText = trxtRoot.GetComponent<TMP_Text>();
+        if (rootText != null)
+        {
+            rootText.text = string.Empty;
+        }
+
         foreach (Transform item in trxtRoot)
         {
             if (Application.isPlaying)

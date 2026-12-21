@@ -497,6 +497,33 @@ public static class TexCore_Rms0304Migration
         {
             knowledge.panelRoot = knowledge.transform.GetChild(0).gameObject;
         }
+
+        ClearTmpText(knowledge.headText);
+        if (knowledge.trxtRoot != null)
+        {
+            ClearTmpText(knowledge.trxtRoot.GetComponent<TMP_Text>());
+        }
+
+        TexCore_UiPanelSanitizer.SanitizeHierarchy(knowledge.transform);
+    }
+
+    private static void ClearTmpText(TMP_Text text)
+    {
+        if (text == null)
+        {
+            return;
+        }
+
+        SerializedObject serialized = new SerializedObject(text);
+        SerializedProperty textProperty = serialized.FindProperty("m_text");
+        if (textProperty != null)
+        {
+            textProperty.stringValue = string.Empty;
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+        }
+
+        text.text = string.Empty;
+        EditorUtility.SetDirty(text);
     }
 
     private static void BindKnowledgeCloseButton(KnowledgeManager knowledge)
