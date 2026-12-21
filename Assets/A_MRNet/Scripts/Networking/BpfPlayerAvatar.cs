@@ -33,6 +33,7 @@ namespace Bpf.Networking
         private Transform nameplate;
         private TextMeshPro nameplateText;
         private BpfPlayerPoseSync poseSync;
+        private bool visualsVisible = true;
 
         public string Nickname => playerName.Value.ToString();
 
@@ -55,6 +56,7 @@ namespace Bpf.Networking
 
             EnsureVisuals();
             poseSync.BindVisuals(headVisual, leftVisual, rightVisual);
+            RefreshVisualVisibility();
 
             BpfNetLog.Info("Bpf|Avatar", "spawned",
                 "玩家头像已同步：clientId=" + OwnerClientId + " 昵称=" + Nickname
@@ -203,8 +205,64 @@ namespace Bpf.Networking
             return TMP_Settings.defaultFontAsset;
         }
 
+        private static bool ShouldShowVisuals(bool isOwner, BpfSessionPhase phase)
+        {
+            // 本机自己的头像仅在校准阶段显示左手/右手方块，校准完成进入 Playing 后隐藏；
+            // 远端玩家头像始终可见。
+            return !isOwner || phase == BpfSessionPhase.Calibrating;
+        }
+
+        private void RefreshVisualVisibility()
+        {
+            if (!IsSpawned)
+            {
+                return;
+            }
+
+            if (headVisual == null && leftVisual == null && rightVisual == null && nameplate == null)
+            {
+                return;
+            }
+
+            BpfSessionPhase phase = BpfSessionState.Instance != null
+                ? BpfSessionState.Instance.Phase
+                : BpfSessionPhase.Offline;
+            SetVisualsVisible(ShouldShowVisuals(IsOwner, phase));
+        }
+
+        private void SetVisualsVisible(bool visible)
+        {
+            if (visualsVisible == visible)
+            {
+                return;
+            }
+
+            visualsVisible = visible;
+            if (headVisual != null)
+            {
+                headVisual.gameObject.SetActive(visible);
+            }
+
+            if (leftVisual != null)
+            {
+                leftVisual.gameObject.SetActive(visible);
+            }
+
+            if (rightVisual != null)
+            {
+                rightVisual.gameObject.SetActive(visible);
+            }
+
+            if (nameplate != null)
+            {
+                nameplate.gameObject.SetActive(visible);
+            }
+        }
+
         private void Update()
         {
+            RefreshVisualVisibility();
+
             // 名牌跟随头顶并面向相机
             if (nameplate != null && headVisual != null)
             {

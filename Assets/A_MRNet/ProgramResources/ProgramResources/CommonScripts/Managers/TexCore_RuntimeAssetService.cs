@@ -119,14 +119,14 @@ public class TexCore_RuntimeAssetService : MonoBehaviour
             Directory.CreateDirectory(runtimeRoot);
             foreach (string relativePath in startupFiles)
             {
-                yield return EnsureFileCopied(relativePath);
+                yield return EnsureFileCopied(relativePath, overwriteExisting: true);
             }
         }
 
         initialized = true;
     }
 
-    private IEnumerator EnsureFileCopied(string normalizePath)
+    private IEnumerator EnsureFileCopied(string normalizePath, bool overwriteExisting = false)
     {
         if (Application.platform != RuntimePlatform.Android)
         {
@@ -139,7 +139,7 @@ public class TexCore_RuntimeAssetService : MonoBehaviour
         }
 
         string targetPath = Path.Combine(runtimeRoot, normalizePath);
-        if (File.Exists(targetPath))
+        if (ShouldSkipCopy(File.Exists(targetPath), overwriteExisting))
         {
             copiedFiles.Add(normalizePath);
             yield break;
@@ -164,6 +164,15 @@ public class TexCore_RuntimeAssetService : MonoBehaviour
             File.WriteAllBytes(targetPath, request.downloadHandler.data);
             copiedFiles.Add(normalizePath);
         }
+    }
+
+    /// <summary>
+    /// 启动配置文件需要覆盖设备上的持久化旧副本（例如升级 APK 后的 Config.xml），
+    /// 普通按需资产保持“已存在即跳过”。
+    /// </summary>
+    private static bool ShouldSkipCopy(bool targetExists, bool overwriteExisting)
+    {
+        return targetExists && !overwriteExisting;
     }
 
     private string BuildStreamingAssetsSourceUrl(string normalizedPath)
