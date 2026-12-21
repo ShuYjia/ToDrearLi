@@ -6,6 +6,7 @@ using MixedReality.Toolkit.SpatialManipulation;
 using MixedReality.Toolkit.Subsystems;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
+using UnityEngine.Events;
 using UnityEngine.InputSystem;
 using UnityEngine.SceneManagement;
 using UnityEngine.XR;
@@ -48,8 +49,15 @@ namespace App.Runtime.HandMenu
             Backpack
         }
 
+        private sealed class ButtonBinding
+        {
+            public PressableButton Button;
+            public UnityAction Action;
+        }
+
         private static ButtonsCanvasHandMenuRuntime instance;
-        private static readonly HashSet<int> SceneButtonBindingIds = new HashSet<int>();
+        private static readonly Dictionary<int, ButtonBinding> BoundButtonActions =
+            new Dictionary<int, ButtonBinding>();
 
         private InputAction leftPrimaryAction;
         private Canvas activeButtonsCanvas;
@@ -71,7 +79,7 @@ namespace App.Runtime.HandMenu
         private static void ResetStatics()
         {
             instance = null;
-            SceneButtonBindingIds.Clear();
+            BoundButtonActions.Clear();
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
@@ -112,18 +120,30 @@ namespace App.Runtime.HandMenu
 
         private void Update()
         {
-            if (!IsButtonsCanvasScene(SceneManager.GetActiveScene().name))
+            if (activeButtonsCanvas == null ||
+                !isConfigured ||
+                !activeButtonsCanvas.gameObject.scene.isLoaded)
             {
-                return;
-            }
+                if (!HasLoadedBusinessScene())
+                {
+                    return;
+                }
 
-            if (!isConfigured)
-            {
+                EnsureLeftPrimaryAction();
                 TryConfigureActiveScene();
             }
 
             if (activeButtonsCanvas == null || !isConfigured)
             {
+                return;
+            }
+
+            if ((visibleUi == VisibleUi.Backpack && linkedBackpackUi == null) ||
+                (visibleUi == VisibleUi.SingleMenu && linkedSingleMenuCanvas == null))
+            {
+                visibleUi = VisibleUi.Buttons;
+                controllerMenuVisible = true;
+                isConfigured = false;
                 return;
             }
 
@@ -156,7 +176,32 @@ namespace App.Runtime.HandMenu
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
-            SceneButtonBindingIds.Clear();
+            PruneDestroyedBindings();
+            bool shouldReset =
+                activeButtonsCanvas == null ||
+                activeButtonsCanvas.gameObject.scene == scene ||
+                IsButtonsCanvasScene(scene.name);
+            if (shouldReset)
+            {
+                ResetSceneState();
+            }
+
+            if (!HasLoadedBusinessScene())
+            {
+                DisposeLeftPrimaryAction();
+                return;
+            }
+
+            if (!shouldReset && isConfigured && activeButtonsCanvas != null)
+            {
+                return;
+            }
+
+            StartCoroutine(ConfigureActiveSceneAfterFrame());
+        }
+
+        private void ResetSceneState()
+        {
             activeButtonsCanvas = null;
             controllerMenuVisible = true;
             visibleUi = VisibleUi.Buttons;
@@ -166,19 +211,12 @@ namespace App.Runtime.HandMenu
             linkedSingleMenuCanvas = null;
             linkedBackpackUi = null;
             hasLinkedUiPoses = false;
-            if (!IsButtonsCanvasScene(scene.name))
-            {
-                DisposeLeftPrimaryAction();
-                return;
-            }
-
-            StartCoroutine(ConfigureActiveSceneAfterFrame());
         }
 
         private IEnumerator ConfigureActiveSceneAfterFrame()
         {
             yield return null;
-            if (!IsButtonsCanvasScene(SceneManager.GetActiveScene().name))
+            if (!HasLoadedBusinessScene())
             {
                 yield break;
             }
@@ -331,26 +369,22 @@ namespace App.Runtime.HandMenu
 
         private void TryConfigureActiveScene()
         {
-            if (!IsButtonsCanvasScene(SceneManager.GetActiveScene().name))
+            Canvas buttonsCanvas;
+            GameObject singleMenuCanvas;
+            GameObject backpackUi;
+            if (!TryResolveSceneObjects(out buttonsCanvas, out singleMenuCanvas, out backpackUi))
             {
                 return;
             }
 
-            activeButtonsCanvas = FindButtonsCanvas();
-            if (activeButtonsCanvas == null)
-            {
-                return;
-            }
-
-            GameObject singleMenuCanvas = FindSceneObject(SingleMenuCanvasName);
-            GameObject backpackUi = FindSceneObject(BackpackUiName);
+            activeButtonsCanvas = buttonsCanvas;
             ConfigureSceneButtonActions(
                 activeButtonsCanvas.gameObject,
                 singleMenuCanvas,
                 backpackUi);
             ConfigureLinkedSceneUi(singleMenuCanvas, backpackUi);
 
-            ControllerLookup controllerLookup = FindObjectOfType<ControllerLookup>(true);
+            ControllerLookup controllerLookup = FindControllerLookup(buttonsCanvas.gameObject.scene);
             XRBaseInteractor leftInteractor = controllerLookup != null
                 ? FindRayInteractor(controllerLookup.LeftHandController)
                 : null;
@@ -374,6 +408,7 @@ namespace App.Runtime.HandMenu
                 return false;
             }
 
+            PruneDestroyedBindings();
             ShowButtonsCanvas(buttonsCanvas, singleMenuCanvas, backpackUi);
 
             Transform listItemsParent = buttonsCanvas.transform.Find(ListItemsParentPath);
@@ -385,24 +420,38 @@ namespace App.Runtime.HandMenu
             PressableButton singleMenuButton = FindButton(listItemsParent, SingleMenuButtonName);
             PressableButton backpackButton = FindButton(listItemsParent, BackpackButtonName);
 
-            if (singleMenuButton != null &&
-                singleMenuCanvas != null &&
-                SceneButtonBindingIds.Add(singleMenuButton.GetInstanceID()))
+            if (singleMenuButton != null)
             {
-                singleMenuButton.OnClicked.AddListener(() => ShowSingleMenuCanvas(
-                    buttonsCanvas,
-                    singleMenuCanvas,
-                    backpackUi));
+                if (singleMenuCanvas != null)
+                {
+                    BindButton(
+                        singleMenuButton,
+                        () => ShowSingleMenuCanvas(
+                            buttonsCanvas,
+                            singleMenuCanvas,
+                            backpackUi));
+                }
+                else
+                {
+                    UnbindButton(singleMenuButton);
+                }
             }
 
-            if (backpackButton != null &&
-                backpackUi != null &&
-                SceneButtonBindingIds.Add(backpackButton.GetInstanceID()))
+            if (backpackButton != null)
             {
-                backpackButton.OnClicked.AddListener(() => ShowBackpackUi(
-                    buttonsCanvas,
-                    singleMenuCanvas,
-                    backpackUi));
+                if (backpackUi != null)
+                {
+                    BindButton(
+                        backpackButton,
+                        () => ShowBackpackUi(
+                            buttonsCanvas,
+                            singleMenuCanvas,
+                            backpackUi));
+                }
+                else
+                {
+                    UnbindButton(backpackButton);
+                }
             }
 
             return singleMenuButton != null || backpackButton != null;
@@ -430,6 +479,12 @@ namespace App.Runtime.HandMenu
             GameObject singleMenuCanvas,
             GameObject backpackUi)
         {
+            if (singleMenuCanvas == null)
+            {
+                ShowButtonsCanvas(buttonsCanvas, null, backpackUi);
+                return;
+            }
+
             SetVisibleUi(
                 VisibleUi.SingleMenu,
                 buttonsCanvas,
@@ -448,6 +503,12 @@ namespace App.Runtime.HandMenu
             GameObject singleMenuCanvas,
             GameObject backpackUi)
         {
+            if (backpackUi == null)
+            {
+                ShowButtonsCanvas(buttonsCanvas, singleMenuCanvas, null);
+                return;
+            }
+
             SetVisibleUi(
                 VisibleUi.Backpack,
                 buttonsCanvas,
@@ -509,7 +570,15 @@ namespace App.Runtime.HandMenu
 
         private void ConfigureLinkedSceneUi(GameObject singleMenuCanvas, GameObject backpackUi)
         {
-            if (hasLinkedUiPoses || activeButtonsCanvas == null)
+            if (activeButtonsCanvas == null)
+            {
+                return;
+            }
+
+            if (hasLinkedUiPoses &&
+                linkedSingleMenuCanvas == singleMenuCanvas &&
+                linkedBackpackUi == backpackUi &&
+                (singleMenuCanvas != null || backpackUi != null))
             {
                 return;
             }
@@ -518,6 +587,7 @@ namespace App.Runtime.HandMenu
             linkedBackpackUi = backpackUi;
             if (linkedSingleMenuCanvas == null && linkedBackpackUi == null)
             {
+                hasLinkedUiPoses = false;
                 return;
             }
 
@@ -571,18 +641,180 @@ namespace App.Runtime.HandMenu
             target.rotation = source.rotation * relativeRotation;
         }
 
-        private static Canvas FindButtonsCanvas()
+        private static bool HasLoadedBusinessScene()
         {
-            Scene activeScene = SceneManager.GetActiveScene();
-            Canvas[] canvases = FindObjectsOfType<Canvas>(true);
-            for (int i = 0; i < canvases.Length; i++)
+            int sceneCount = SceneManager.sceneCount;
+            for (int i = 0; i < sceneCount; i++)
             {
-                Canvas canvas = canvases[i];
-                if (canvas != null &&
-                    canvas.name == ButtonsCanvasObjectName &&
-                    canvas.gameObject.scene == activeScene)
+                Scene scene = SceneManager.GetSceneAt(i);
+                if (scene.IsValid() && scene.isLoaded && IsButtonsCanvasScene(scene.name))
                 {
-                    return canvas;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryResolveSceneObjects(
+            out Canvas buttonsCanvas,
+            out GameObject singleMenuCanvas,
+            out GameObject backpackUi)
+        {
+            buttonsCanvas = null;
+            singleMenuCanvas = null;
+            backpackUi = null;
+
+            int sceneCount = SceneManager.sceneCount;
+            for (int i = 0; i < sceneCount; i++)
+            {
+                Scene scene = SceneManager.GetSceneAt(i);
+                if (scene.IsValid() &&
+                    scene.isLoaded &&
+                    scene.name == TexCore_LoadScene.BusinessSceneName &&
+                    TryFindSceneObjects(scene, out buttonsCanvas, out singleMenuCanvas, out backpackUi))
+                {
+                    return true;
+                }
+            }
+
+            Scene activeScene = SceneManager.GetActiveScene();
+            if (activeScene.IsValid() &&
+                activeScene.isLoaded &&
+                activeScene.name != TexCore_LoadScene.BusinessSceneName &&
+                IsButtonsCanvasScene(activeScene.name) &&
+                TryFindSceneObjects(activeScene, out buttonsCanvas, out singleMenuCanvas, out backpackUi))
+            {
+                return true;
+            }
+
+            for (int i = 0; i < sceneCount; i++)
+            {
+                Scene scene = SceneManager.GetSceneAt(i);
+                if (!scene.IsValid() ||
+                    !scene.isLoaded ||
+                    scene == activeScene ||
+                    scene.name == TexCore_LoadScene.BusinessSceneName ||
+                    !IsButtonsCanvasScene(scene.name))
+                {
+                    continue;
+                }
+
+                if (TryFindSceneObjects(scene, out buttonsCanvas, out singleMenuCanvas, out backpackUi))
+                {
+                    return true;
+                }
+            }
+
+            buttonsCanvas = null;
+            singleMenuCanvas = null;
+            backpackUi = null;
+            return false;
+        }
+
+        private static bool TryFindSceneObjects(
+            Scene scene,
+            out Canvas buttonsCanvas,
+            out GameObject singleMenuCanvas,
+            out GameObject backpackUi)
+        {
+            buttonsCanvas = null;
+            singleMenuCanvas = null;
+            backpackUi = null;
+            if (!scene.IsValid() || !scene.isLoaded)
+            {
+                return false;
+            }
+
+            GameObject[] rootObjects = scene.GetRootGameObjects();
+            for (int i = 0; i < rootObjects.Length; i++)
+            {
+                GameObject root = rootObjects[i];
+                if (root == null)
+                {
+                    continue;
+                }
+
+                if (buttonsCanvas == null && root.name == ButtonsCanvasObjectName)
+                {
+                    buttonsCanvas = root.GetComponent<Canvas>();
+                    if (buttonsCanvas == null)
+                    {
+                        buttonsCanvas = root.GetComponentInChildren<Canvas>(true);
+                    }
+                }
+                else if (singleMenuCanvas == null && root.name == SingleMenuCanvasName)
+                {
+                    singleMenuCanvas = root;
+                }
+                else if (backpackUi == null && root.name == BackpackUiName)
+                {
+                    backpackUi = root;
+                }
+            }
+
+            if (buttonsCanvas == null || singleMenuCanvas == null || backpackUi == null)
+            {
+                for (int i = 0; i < rootObjects.Length; i++)
+                {
+                    GameObject root = rootObjects[i];
+                    if (root == null)
+                    {
+                        continue;
+                    }
+
+                    Transform[] transforms = root.GetComponentsInChildren<Transform>(true);
+                    for (int j = 0; j < transforms.Length; j++)
+                    {
+                        Transform candidate = transforms[j];
+                        if (candidate == null)
+                        {
+                            continue;
+                        }
+
+                        if (buttonsCanvas == null && candidate.name == ButtonsCanvasObjectName)
+                        {
+                            buttonsCanvas = candidate.GetComponent<Canvas>();
+                        }
+                        else if (singleMenuCanvas == null && candidate.name == SingleMenuCanvasName)
+                        {
+                            singleMenuCanvas = candidate.gameObject;
+                        }
+                        else if (backpackUi == null && candidate.name == BackpackUiName)
+                        {
+                            backpackUi = candidate.gameObject;
+                        }
+                    }
+
+                    if (buttonsCanvas != null && singleMenuCanvas != null && backpackUi != null)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return buttonsCanvas != null;
+        }
+
+        private static ControllerLookup FindControllerLookup(Scene scene)
+        {
+            if (!scene.IsValid() || !scene.isLoaded)
+            {
+                return null;
+            }
+
+            GameObject[] rootObjects = scene.GetRootGameObjects();
+            for (int i = 0; i < rootObjects.Length; i++)
+            {
+                if (rootObjects[i] == null)
+                {
+                    continue;
+                }
+
+                ControllerLookup lookup = rootObjects[i].GetComponentInChildren<ControllerLookup>(true);
+                if (lookup != null)
+                {
+                    return lookup;
                 }
             }
 
@@ -597,22 +829,85 @@ namespace App.Runtime.HandMenu
                 : null;
         }
 
-        private static GameObject FindSceneObject(string objectName)
+        private static void BindButton(PressableButton button, UnityAction action)
         {
-            Scene activeScene = SceneManager.GetActiveScene();
-            GameObject[] objects = FindObjectsOfType<GameObject>(true);
-            for (int i = 0; i < objects.Length; i++)
+            if (button == null || action == null)
             {
-                GameObject candidate = objects[i];
-                if (candidate != null &&
-                    candidate.name == objectName &&
-                    candidate.scene == activeScene)
+                return;
+            }
+
+            int buttonId = button.GetInstanceID();
+            ButtonBinding existing;
+            if (BoundButtonActions.TryGetValue(buttonId, out existing))
+            {
+                if (existing.Button != null)
                 {
-                    return candidate;
+                    existing.Button.OnClicked.RemoveListener(existing.Action);
+                }
+
+                BoundButtonActions.Remove(buttonId);
+            }
+
+            button.OnClicked.AddListener(action);
+            BoundButtonActions[buttonId] = new ButtonBinding
+            {
+                Button = button,
+                Action = action
+            };
+        }
+
+        private static void UnbindButton(PressableButton button)
+        {
+            if (button == null)
+            {
+                return;
+            }
+
+            int buttonId = button.GetInstanceID();
+            ButtonBinding existing;
+            if (!BoundButtonActions.TryGetValue(buttonId, out existing))
+            {
+                return;
+            }
+
+            if (existing.Button != null)
+            {
+                existing.Button.OnClicked.RemoveListener(existing.Action);
+            }
+
+            BoundButtonActions.Remove(buttonId);
+        }
+
+        private static void PruneDestroyedBindings()
+        {
+            if (BoundButtonActions.Count == 0)
+            {
+                return;
+            }
+
+            List<int> destroyedIds = null;
+            foreach (KeyValuePair<int, ButtonBinding> pair in BoundButtonActions)
+            {
+                if (pair.Value == null || pair.Value.Button == null)
+                {
+                    if (destroyedIds == null)
+                    {
+                        destroyedIds = new List<int>();
+                    }
+
+                    destroyedIds.Add(pair.Key);
                 }
             }
 
-            return null;
+            if (destroyedIds == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < destroyedIds.Count; i++)
+            {
+                BoundButtonActions.Remove(destroyedIds[i]);
+            }
         }
 
         private static void SetVisibleUi(
@@ -621,6 +916,15 @@ namespace App.Runtime.HandMenu
             GameObject singleMenuCanvas,
             GameObject backpackUi)
         {
+            if (selectedUi == VisibleUi.SingleMenu && singleMenuCanvas == null)
+            {
+                selectedUi = VisibleUi.Buttons;
+            }
+            else if (selectedUi == VisibleUi.Backpack && backpackUi == null)
+            {
+                selectedUi = VisibleUi.Buttons;
+            }
+
             SetPanelVisible(buttonsCanvas, selectedUi == VisibleUi.Buttons);
             SetPanelVisible(singleMenuCanvas, selectedUi == VisibleUi.SingleMenu);
             SetPanelVisible(backpackUi, selectedUi == VisibleUi.Backpack);
