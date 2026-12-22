@@ -7,6 +7,7 @@ using System;
 using UnityEngine.EventSystems;
 using System.Net.NetworkInformation;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// 输入题类型
@@ -35,6 +36,41 @@ public class Panel_Input : PanelTopicBase, IGetData
     public List<TextMeshProUGUI> texts;
 
     public List<GameObject> uiElements = new List<GameObject>();
+
+    private bool applyingRemoteForm;
+    private bool formDirty;
+    private float formDirtySince;
+    private bool formListenersAttached;
+
+    private void Update()
+    {
+        // Client 输入值防抖同步：编辑停顿后把完整表单值交给 Host 校验/广播。
+        if (!formDirty || applyingRemoteForm || BpfStepAuthority.IsRemoteApplying)
+        {
+            return;
+        }
+
+        if (Time.unscaledTime - formDirtySince < 0.25f)
+        {
+            return;
+        }
+
+        if (BpfCollaborationRequestApi.IsPlayingClient() && !BpfStepAuthority.IsRemoteApplying &&
+            BpfCollaborationRequestApi.IsSupportedActiveNode())
+        {
+            formDirty = false;
+            BpfStepAuthority.NotifyPendingToUser();
+            BpfCollaborationRequestApi.RequestOperation(
+                BpfOperationKind.TextInput,
+                "Input|" + (datas != null ? datas.name : string.Empty),
+                gameObject,
+                BuildFormValues(),
+                string.Empty);
+            return;
+        }
+
+        formDirty = false;
+    }
 
     public override void Start()
     {
@@ -76,17 +112,163 @@ public class Panel_Input : PanelTopicBase, IGetData
         }
         TexCore_EventCenter.Broadcast<string>(TexCore_EventType.显示标题, topicData.hintTexts[stepIndex]);
 
-        //foreach (var item in uiElements)
-        //{
-        //    if (item.gameObject.GetComponent<TMP_InputField>())
-        //    {
-        //        item.gameObject.AddComponent<InputField_TMP_WebGL>();
-        //    }
-        //}
+        AttachFormListeners();
+    }
+
+    private void AttachFormListeners()
+    {
+        if (formListenersAttached || uiElements == null)
+        {
+            return;
+        }
+
+        formListenersAttached = true;
+        for (int i = 0; i < uiElements.Count; i++)
+        {
+            GameObject item = uiElements[i];
+            if (item == null) continue;
+            TMP_InputField input = item.GetComponent<TMP_InputField>();
+            if (input != null)
+            {
+                input.onValueChanged.AddListener(HandleFormControlChanged);
+                continue;
+            }
+
+            TMP_Dropdown dropdown = item.GetComponent<TMP_Dropdown>();
+            if (dropdown != null)
+            {
+                dropdown.onValueChanged.AddListener(HandleDropdownChanged);
+            }
+        }
+    }
+
+    private void HandleFormControlChanged(string _)
+    {
+        MarkFormDirty();
+    }
+
+    private void HandleDropdownChanged(int _)
+    {
+        MarkFormDirty();
+    }
+
+    private void MarkFormDirty()
+    {
+        if (applyingRemoteForm || BpfStepAuthority.IsRemoteApplying)
+        {
+            return;
+        }
+
+        formDirty = true;
+        formDirtySince = Time.unscaledTime;
+    }
+
+    public override string BuildFormValues()
+    {
+        Dictionary<string, string> map = new Dictionary<string, string>();
+        if (uiElements != null)
+        {
+            for (int i = 0; i < uiElements.Count; i++)
+            {
+                map["field" + i] = ReadFormValue(uiElements[i]);
+            }
+        }
+
+        return BpfCollabJson.Serialize(map);
+    }
+
+    private static string ReadFormValue(GameObject item)
+    {
+        if (item == null) return string.Empty;
+        TMP_InputField input = item.GetComponent<TMP_InputField>();
+        if (input != null) return input.text ?? string.Empty;
+        TMP_Dropdown dropdown = item.GetComponent<TMP_Dropdown>();
+        if (dropdown != null) return dropdown.captionText != null ? dropdown.captionText.text : string.Empty;
+        int index = -1;
+        foreach (TexCore_Interaction_UGUI child in item.GetComponentsInChildren<TexCore_Interaction_UGUI>())
+        {
+            if (child != null && child.isSelect)
+            {
+                index = child.transform.GetSiblingIndex();
+            }
+        }
+
+        return index.ToString();
+    }
+
+    public override void ApplyFormValues(string formValues)
+    {
+        if (uiElements == null || string.IsNullOrEmpty(formValues))
+        {
+            return;
+        }
+
+        Dictionary<string, string> map = BpfCollabJson.Parse(formValues);
+        if (map.Count == 0)
+        {
+            return;
+        }
+
+        applyingRemoteForm = true;
+        try
+        {
+            for (int i = 0; i < uiElements.Count; i++)
+            {
+                string value;
+                if (!map.TryGetValue("field" + i, out value)) continue;
+                GameObject item = uiElements[i];
+                if (item == null) continue;
+                TMP_InputField input = item.GetComponent<TMP_InputField>();
+                if (input != null)
+                {
+                    input.SetTextWithoutNotify(value ?? string.Empty);
+                    continue;
+                }
+
+                TMP_Dropdown dropdown = item.GetComponent<TMP_Dropdown>();
+                if (dropdown != null && dropdown.options != null)
+                {
+                    for (int option = 0; option < dropdown.options.Count; option++)
+                    {
+                        if (dropdown.options[option].text == value)
+                        {
+                            dropdown.SetValueWithoutNotify(option);
+                            if (dropdown.captionText != null)
+                            {
+                                dropdown.captionText.text = value;
+                            }
+
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            applyingRemoteForm = false;
+            formDirty = false;
+        }
     }
 
     public override void OnClick(GameObject obj)
     {
+        if (obj != null && obj.name == "确定" && !BpfStepAuthority.IsRemoteApplying &&
+            BpfCollaborationRequestApi.IsPlayingClient() &&
+            BpfCollaborationRequestApi.IsSupportedActiveNode())
+        {
+            BpfStepVerdict verdict = BpfCollaborationRequestApi.RequestOperation(
+                BpfOperationKind.ButtonSubmit,
+                "Input|" + (datas != null ? datas.name : string.Empty),
+                obj,
+                BuildFormValues(),
+                string.Empty);
+            if (verdict != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         base.OnClick(obj);
         BpfLog.Info(BpfLogCategory.UI, "panel_input.on_click", "点击：" + datas.name + obj.name);
         switch (obj.name)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Bpf.Networking;
 using MixedReality.Toolkit.SpatialManipulation;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -46,6 +47,143 @@ public sealed class TexCore_0809M08ScrewSequence : MonoBehaviour
 
     /// <summary>入场抑制只执行一次，避免每帧覆盖动画状态。</summary>
     private bool screwAnimatorsSuppressed;
+
+    // ---- 协议 v5 全员协作：Host 权威螺丝完成位/顺序/箱盖门禁 ----
+    private int collaborationCompletedMask;
+    private int collaborationFirstIncomplete = -1;
+    private bool collaborationInitialized;
+    private bool collaborationLidDone;
+    private bool collaborationTakeOutDone;
+
+    /// <summary>Host 捕获：8 颗螺丝完成位掩码、第一颗未完成索引、动画触发与箱盖/取桩状态。</summary>
+    public string CaptureCollaborationState()
+    {
+        ResolveScrewSteps();
+        ResolveLidReferences();
+        int mask = 0;
+        for (int i = 0; i < screwSteps.Count; i++)
+        {
+            if (screwSteps[i] != null && screwSteps[i].WasCompletedByUser)
+            {
+                mask |= 1 << i;
+            }
+        }
+
+        int first = FindFirstIncomplete();
+        return BpfCollabJson.FromPairs(
+            "mask", mask.ToString(),
+            "first", first.ToString(),
+            "animatorIndex", animatorTriggeredIndex.ToString(),
+            "lidDone", lidStep != null && lidStep.WasCompletedByUser ? "True" : "False",
+            "takeOutDone", takeOutStep != null && takeOutStep.WasCompletedByUser ? "True" : "False",
+            "count", screwSteps.Count.ToString());
+    }
+
+    /// <summary>Client 应用 Host 权威螺丝顺序与箱盖门禁状态。</summary>
+    public void ApplyCollaborationState(string stateJson, int stateVersion)
+    {
+        if (string.IsNullOrEmpty(stateJson)) return;
+        Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
+        if (!map.ContainsKey("mask")) return;
+
+        ResolveScrewSteps();
+        ResolveLidReferences();
+        collaborationCompletedMask = BpfCollabJson.GetInt(stateJson, "mask", 0);
+        collaborationFirstIncomplete = BpfCollabJson.GetInt(stateJson, "first", 0);
+        collaborationLidDone = BpfCollabJson.GetBool(stateJson, "lidDone", false);
+        collaborationTakeOutDone = BpfCollabJson.GetBool(stateJson, "takeOutDone", false);
+        collaborationInitialized = true;
+        int animatorIndex = BpfCollabJson.GetInt(stateJson, "animatorIndex", -1);
+        if (animatorIndex >= 0 && animatorIndex != animatorTriggeredIndex)
+        {
+            animatorTriggeredIndex = animatorIndex;
+        }
+
+        ApplyScrewInteractionStates(GetEffectiveFirstIncomplete());
+        ApplyScrewVisibility();
+    }
+
+    private bool IsCollaborationScrewDone(int index)
+    {
+        return collaborationInitialized && (collaborationCompletedMask & (1 << index)) != 0;
+    }
+
+    private int GetEffectiveFirstIncomplete()
+    {
+        if (BpfCollaborationRequestApi.IsPlayingClient() && collaborationInitialized &&
+            collaborationFirstIncomplete >= 0)
+        {
+            return collaborationFirstIncomplete;
+        }
+
+        return FindFirstIncomplete();
+    }
+
+    public bool IsCollaborationLidDone => collaborationInitialized && collaborationLidDone;
+
+    public bool AreAllCollaborationScrewsDone
+    {
+        get
+        {
+            int expected = (1 << ScrewCount) - 1;
+            return collaborationInitialized && (collaborationCompletedMask & expected) == expected;
+        }
+    }
+
+    public bool IsCollaborationTakeOutDone => collaborationInitialized && collaborationTakeOutDone;
+
+    /// <summary>按螺丝步骤对象解析其在 1→8 序列中的序号（Host 协作校验用）。</summary>
+    public bool TryGetCollaborationScrewIndex(GameObject stepObject, out int index)
+    {
+        index = -1;
+        if (stepObject == null)
+        {
+            return false;
+        }
+
+        ResolveScrewSteps();
+        for (int i = 0; i < screwSteps.Count; i++)
+        {
+            if (screwSteps[i] != null && screwSteps[i].gameObject == stepObject)
+            {
+                index = i;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool TryHandleCollaborationCompleteScrew(int index, out string error)
+    {
+        error = string.Empty;
+        ResolveScrewSteps();
+        if (index < 0 || index >= screwSteps.Count)
+        {
+            error = "screw_index_invalid";
+            return false;
+        }
+
+        int first = FindFirstIncomplete();
+        if (first != index)
+        {
+            error = "screw_out_of_order";
+            return false;
+        }
+
+        TexCore_OrderedPlacementStep step = screwSteps[index];
+        if (step == null || step.WasCompletedByUser)
+        {
+            error = "screw_already_completed";
+            return false;
+        }
+
+        // 与本地 CompleteFromUser 相同地标记用户完成，再走业务点击推进题目状态；
+        // 调用方（Bridge）已在 executingForClient 保护中，不会再次被拦截。
+        step.ApplyRemoteCompletion(0);
+        TexCore_BusinessManager.OnClick(step.gameObject);
+        return true;
+    }
 
     private void LateUpdate()
     {
@@ -98,8 +236,8 @@ public sealed class TexCore_0809M08ScrewSequence : MonoBehaviour
         // 入场抑制：8 颗螺丝的动画一律先关闭，禁止进入关卡后自动播放。
         SuppressScrewAnimatorAutoPlay();
 
-        // 找到第一颗尚未完成的螺丝。
-        int firstIncomplete = FindFirstIncomplete();
+        // 找到第一颗尚未完成的螺丝（Client 以 Host 权威顺序为准）。
+        int firstIncomplete = GetEffectiveFirstIncomplete();
 
         // 交互状态与动画反馈：只有“00开箱取出充电桩”主题激活时才按照
         // 1 → 8 驱动。题目未激活时不干预共享框架的步骤状态。
@@ -131,7 +269,9 @@ public sealed class TexCore_0809M08ScrewSequence : MonoBehaviour
                 continue;
             }
 
-            FinishState desiredState = step.WasCompletedByUser
+            bool completed = step.WasCompletedByUser ||
+                             (BpfCollaborationRequestApi.IsPlayingClient() && IsCollaborationScrewDone(index));
+            FinishState desiredState = completed
                 ? FinishState.已完成
                 : index == firstIncomplete
                     ? FinishState.等待触发

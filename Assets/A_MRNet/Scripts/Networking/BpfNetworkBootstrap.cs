@@ -49,6 +49,7 @@ namespace Bpf.Networking
         [SerializeField] private BpfLocalRigPoseSource localPoseSource;
         [SerializeField] private BpfNetMessageRouter messageRouter;
         [SerializeField] private BpfTexCoreNetworkBridge texCoreBridge;
+        [SerializeField] private BpfCollaborationRuntime collaborationRuntime;
         [SerializeField] private BpfSessionAVSync avSync;
         [SerializeField] private BpfCalibrationCapture calibrationCapture;
 
@@ -65,6 +66,7 @@ namespace Bpf.Networking
         public BpfNetworkSceneRouter SceneRouter => sceneRouter;
         public BpfLocalRigPoseSource LocalPoseSource => localPoseSource;
         public BpfTexCoreNetworkBridge TexCoreBridge => texCoreBridge;
+        public BpfCollaborationRuntime CollaborationRuntime => collaborationRuntime;
         public BpfSessionAVSync AvSync => avSync;
         public BpfCalibrationCapture CalibrationCapture => calibrationCapture;
 
@@ -253,6 +255,16 @@ namespace Bpf.Networking
             if (texCoreBridge == null)
             {
                 texCoreBridge = gameObject.AddComponent<BpfTexCoreNetworkBridge>();
+            }
+
+            if (collaborationRuntime == null)
+            {
+                collaborationRuntime = GetComponent<BpfCollaborationRuntime>();
+            }
+
+            if (collaborationRuntime == null)
+            {
+                collaborationRuntime = gameObject.AddComponent<BpfCollaborationRuntime>();
             }
 
             if (avSync == null)
@@ -516,6 +528,11 @@ namespace Bpf.Networking
 
                 // 断线释放抓取物：它占用的物体归还给大家，并广播。
                 BpfInteractiveRegistry.ReleaseByOwner(clientId);
+                if (collaborationRuntime != null)
+                {
+                    collaborationRuntime.Authority.OnClientDisconnected(clientId);
+                }
+
                 return;
             }
 
@@ -541,6 +558,10 @@ namespace Bpf.Networking
             BpfRackAssemblyNetwork.DestroyAllLocalInstances();
             BpfObjectStateRegistry.Clear();
             BpfRackAssemblyNetwork.ResetSessionState();
+            if (collaborationRuntime != null)
+            {
+                collaborationRuntime.ResetSessionState();
+            }
             BpfNetLog.Info(LogTag, "client_stopped", "网络会话已停止（wasHost=" + wasHost + "）");
         }
 

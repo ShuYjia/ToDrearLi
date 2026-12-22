@@ -30,7 +30,10 @@ namespace Bpf.Networking
 
         [Header("版本")]
         [Tooltip("协议版本。载荷结构变更时必须 +1，旧客户端将被拒绝。")]
-        public int protocolVersion = 4;
+        public int protocolVersion = 5;
+
+        /// <summary>当前协议版本常量，供测试与连接审批统一引用。</summary>
+        public const int CurrentProtocolVersion = 5;
 
         public string appVersion = "1.0.0";
         public string contentVersion = "1.0.0";

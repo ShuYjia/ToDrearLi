@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 using MRAdaptiveTraining;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
@@ -41,8 +42,15 @@ public sealed class TexCore_M02InputValidationStep : TexCore_InteracterBase, ITe
     private bool stepActive;
     private bool completed;
     private bool userCompleted;
+    private bool applyingRemoteForm;
+    private bool formDirty;
+    private float formDirtySince;
 
     public bool WasCompletedByUser => userCompleted;
+
+    public bool IsStepActive => stepActive;
+
+    public bool IsCompleted => completed;
 
     public M02InputValidationMode Mode => mode;
 
@@ -213,8 +221,126 @@ public sealed class TexCore_M02InputValidationStep : TexCore_InteracterBase, ITe
         HideGuidance();
     }
 
+    public string BuildFormValues()
+    {
+        Dictionary<string, string> map = new Dictionary<string, string>();
+        if (inputFields != null)
+        {
+            for (int index = 0; index < inputFields.Length; index++)
+            {
+                map["field" + index] = inputFields[index] != null ? inputFields[index].text ?? string.Empty : string.Empty;
+            }
+        }
+
+        return BpfCollabJson.Serialize(map);
+    }
+
+    public void ApplyFormValues(string formValues)
+    {
+        if (inputFields == null || string.IsNullOrEmpty(formValues)) return;
+        Dictionary<string, string> map = BpfCollabJson.Parse(formValues);
+        applyingRemoteForm = true;
+        try
+        {
+            for (int index = 0; index < inputFields.Length; index++)
+            {
+                InputField field = inputFields[index];
+                if (field == null) continue;
+                string value;
+                if (map.TryGetValue("field" + index, out value))
+                {
+                    field.SetTextWithoutNotify(value ?? string.Empty);
+                }
+            }
+        }
+        finally
+        {
+            applyingRemoteForm = false;
+        }
+
+        formDirty = false;
+        RefreshGuidance();
+    }
+
+    public void ApplyRemoteValidationMessage(string message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            ClearMessage();
+        }
+        else
+        {
+            ShowPageMessage(message);
+        }
+
+        RefreshGuidance();
+    }
+
+    public bool TryConsumePendingFormSync(out string formValues)
+    {
+        formValues = null;
+        if (!formDirty || applyingRemoteForm) return false;
+        if (Time.unscaledTime - formDirtySince < 0.25f) return false;
+        formDirty = false;
+        formValues = BuildFormValues();
+        return true;
+    }
+
+    public void ClearPendingFormSync()
+    {
+        formDirty = false;
+    }
+
+    /// <summary>Host 权威执行：套用请求方字段值后复用原规则校验与完成入口。</summary>
+    public bool TryExecuteRemoteSubmit(string inputData, out string error)
+    {
+        if (completed)
+        {
+            error = "already_completed";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(inputData))
+        {
+            ApplyFormValues(inputData);
+        }
+
+        string[] values = ReadValues();
+        if (!TexCore_M02InputRules.TryValidate(mode, values, out error))
+        {
+            ShowValidationMessage(error);
+            RefreshGuidance();
+            return false;
+        }
+
+        if (!stepActive)
+        {
+            error = "step_not_active";
+            return false;
+        }
+
+        completed = true;
+        userCompleted = true;
+        stepActive = false;
+        ClearMessage();
+        ApplyButtonState();
+        HideGuidance();
+        TexCore_BusinessManager.OnClick(gameObject);
+        error = null;
+        return true;
+    }
+
     private void Submit()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction(
+                    "M02", "InputSubmit", BuildFormValues()) != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!stepActive || completed) return;
 
         if (!TexCore_M02InputRules.TryValidate(mode, ReadValues(), out string error))
@@ -340,8 +466,11 @@ public sealed class TexCore_M02InputValidationStep : TexCore_InteracterBase, ITe
     /// </summary>
     private void OnInputChanged(string value)
     {
+        if (applyingRemoteForm) return;
         ClearMessage();
         RefreshGuidance();
+        formDirty = true;
+        formDirtySince = Time.unscaledTime;
     }
 
     /// <summary>

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Bpf.Networking;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using DG.Tweening;
@@ -129,6 +130,11 @@ public class NodePanelBase : TexCore_PlaneBase
 
     public virtual void NextTopic()//跳转到下一个子节点
     {
+        if (!BpfStepAuthority.IsRemoteApplying && TryRequestFlowNavigation(BpfFlowAction.NextTopic))
+        {
+            return;
+        }
+
         OnChildOver();
 
         if (activeChild.datas.GetIndexSelf()+1 < datas.childData.Count) //如果当前不是最后一个子节点
@@ -223,8 +229,87 @@ public class NodePanelBase : TexCore_PlaneBase
         return null;
     }
 
+    /// <summary>
+    /// 全员协作：Client 的节点/题目导航请求先走 Host 权威；单机/Host 返回 false
+    /// 由原逻辑本地执行（Host 状态变化由运行时同步）。
+    /// </summary>
+    public bool TryRequestFlowNavigation(BpfFlowAction action, string targetNode = null, string targetTopic = null)
+    {
+        if (BpfStepAuthority.IsRemoteApplying || !BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            return false;
+        }
+
+        if (datas == null || !BpfCollaborationScope.IsSupportedNode(datas.name))
+        {
+            return false;
+        }
+
+        BpfStepVerdict verdict = BpfCollaborationRequestApi.RequestFlow(action, targetNode, targetTopic, null);
+        return verdict != BpfStepVerdict.Local;
+    }
+
     public  override void OnClick(GameObject obj)
     {
+        if (obj == null)
+        {
+            return;
+        }
+
+        // 联机 Client：支持节点内的菜单/下一步/业务点击统一交由 Host 裁决。
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient() &&
+            datas != null && BpfCollaborationScope.IsSupportedNode(datas.name))
+        {
+            if (obj.tag != null && obj.tag.Equals("MenuBtn"))
+            {
+                if (datas.parent != null && datas.parent.childData != null)
+                {
+                    for (int i = 0; i < datas.parent.childData.Count; i++)
+                    {
+                        if (datas.parent.childData[i] != null && obj.name.Equals(datas.parent.childData[i].name))
+                        {
+                            if (BpfCollaborationRequestApi.RequestFlow(
+                                    BpfFlowAction.SelectModule, obj.name, null, null) != BpfStepVerdict.Local)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if (datas.childData != null)
+                {
+                    for (int i = 0; i < datas.childData.Count; i++)
+                    {
+                        if (datas.childData[i] != null && obj.name.Equals(datas.childData[i].name))
+                        {
+                            if (BpfCollaborationRequestApi.RequestFlow(
+                                    BpfFlowAction.SelectTopic, datas.name, obj.name, null) != BpfStepVerdict.Local)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            else if (obj.name == "下一步")
+            {
+                if (BpfCollaborationRequestApi.RequestFlow(
+                        BpfFlowAction.NextTopic, datas.name, null, null) != BpfStepVerdict.Local)
+                {
+                    return;
+                }
+            }
+            else
+            {
+                if (BpfCollaborationRequestApi.RequestOperation(
+                        BpfOperationKind.BusinessClick, obj.name, obj, null, null) != BpfStepVerdict.Local)
+                {
+                    return;
+                }
+            }
+        }
+
         //Debug.Log("NodePanelBase:" + obj.name);
         //base.OnClick(obj);
         if (obj.tag.Equals("MenuBtn"))//如果点击的是菜单层（用于题目之间的自由跳转）
@@ -265,6 +350,11 @@ public class NodePanelBase : TexCore_PlaneBase
 
     public  void ClickNext()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && TryRequestFlowNavigation(BpfFlowAction.NextTopic))
+        {
+            return;
+        }
+
         if (activeChild.datas.GetIndexSelf() + 1 < datas.childData.Count)//监听子面板的下一步
         {
             TexCore_EventCenter.Broadcast<string>(TexCore_EventType.完成题目, activeChild.datas.name);

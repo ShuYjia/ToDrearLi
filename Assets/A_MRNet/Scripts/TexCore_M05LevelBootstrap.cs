@@ -10,6 +10,7 @@ using UnityEngine.Events;
 using UnityEngine.SceneManagement;
 using UnityEngine.XR.Interaction.Toolkit;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// Installs the current TexCore M05 interaction reporters into the existing
@@ -339,6 +340,10 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
     private bool completed;
     private bool userCompleted;
     private float errorVisibleUntil;
+    private int collaborationErrorSeq;
+    private float nextCollaborationMarkRequestTime;
+    private float nextCollaborationSnapRequestTime;
+    private int lastRequestedDatumIndex = -1;
     private readonly List<LineRenderer> completedLines = new List<LineRenderer>();
     // One persistent line per grid segment: a repeated release on the same
     // endpoints can never spawn a second object.
@@ -403,6 +408,313 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
     public string PhaseName => PhaseNameFor(preparationPhase);
     public string PhaseHint => BackpackHint;
     public bool IsCompleted => completed;
+
+    public bool IsStepActive => stepActive;
+
+    public string PreparationPhaseKey => preparationPhase.ToString();
+
+    /// <summary>Host 权威状态捕获：阶段、8 个基准点、已完成线段与错误反馈序号。</summary>
+    public string CaptureCollaborationState()
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["phase"] = ((int)preparationPhase).ToString(),
+            ["phaseName"] = preparationPhase.ToString(),
+            ["segmentCount"] = segments.Count.ToString(),
+            ["stepActive"] = stepActive ? "True" : "False",
+            ["completed"] = completed ? "True" : "False",
+            ["errorSeq"] = collaborationErrorSeq.ToString(),
+        };
+
+        System.Text.StringBuilder done = new System.Text.StringBuilder();
+        for (int i = 0; i < segments.Count; i++)
+        {
+            if (segments[i].completed) done.Append(i).Append(',');
+        }
+
+        map["segmentsDone"] = done.ToString().TrimEnd(',');
+
+        System.Text.StringBuilder mask = new System.Text.StringBuilder();
+        for (int i = 0; i < datumMarks.Count; i++)
+        {
+            mask.Append(datumMarks[i].marker != null ? '1' : '0');
+        }
+
+        map["datumMask"] = mask.ToString();
+        return BpfCollabJson.Serialize(map);
+    }
+
+    /// <summary>
+    /// Client 应用 Host 权威绘制状态：只刷新阶段、工具可见性、基准点、已完成线段
+    /// 与错误提示，不触发本地完成/回到背包/向 Host 发请求。
+    /// </summary>
+    public void ApplyCollaborationState(string stateJson, int stateVersion)
+    {
+        if (string.IsNullOrEmpty(stateJson)) return;
+        Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
+        if (!map.ContainsKey("phase")) return;
+
+        BuildDatumMarks();
+        int phaseValue = BpfCollabJson.GetInt(stateJson, "phase", 0);
+        PreparationPhase target = (PreparationPhase)Mathf.Clamp(
+            phaseValue, (int)PreparationPhase.Inactive, (int)PreparationPhase.Completed);
+
+        int errorSeq = BpfCollabJson.GetInt(stateJson, "errorSeq", 0);
+        if (errorSeq > collaborationErrorSeq)
+        {
+            collaborationErrorSeq = errorSeq;
+            onIncorrectSegment?.Invoke();
+            if (errorMessage != null)
+            {
+                errorMessage.SetActive(true);
+                errorVisibleUntil = Time.time + 1f;
+            }
+        }
+        else
+        {
+            collaborationErrorSeq = errorSeq;
+        }
+
+        // 基准点标记位同步。
+        string mask = BpfCollabJson.Get(stateJson, "datumMask", string.Empty);
+        bool allDatumMarked = datumMarks.Count == ExpectedDatumMarkCount && mask.Length >= datumMarks.Count;
+        for (int i = 0; i < datumMarks.Count; i++)
+        {
+            bool marked = i < mask.Length && mask[i] == '1';
+            DatumMark datum = datumMarks[i];
+            if (marked && datum.marker == null)
+            {
+                datum.marker = CreateDatumMarker(i, datum.position);
+            }
+            else if (!marked && datum.marker != null)
+            {
+                if (Application.isPlaying) Destroy(datum.marker);
+                else DestroyImmediate(datum.marker);
+                datum.marker = null;
+            }
+
+            if (!marked) allDatumMarked = false;
+        }
+
+        // 已完成线段同步（复用原黑线绘制，不触发本地 CompleteTopic）。
+        string done = BpfCollabJson.Get(stateJson, "segmentsDone", string.Empty);
+        if (!string.IsNullOrEmpty(done))
+        {
+            string[] parts = done.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int index;
+                if (!int.TryParse(parts[i], out index) || index < 0 || index >= segments.Count) continue;
+                if (segments[index].completed) continue;
+                segments[index].completed = true;
+                DrawCompletedLine(index, segments[index]);
+            }
+        }
+
+        // 工具与阶段视觉。
+        if (target >= PreparationPhase.SummonLaserLevel && target <= PreparationPhase.AnimatingLaserRay)
+        {
+            if (laserLevel != null)
+            {
+                if (!laserLevel.gameObject.activeSelf) laserLevel.gameObject.SetActive(true);
+                if (target >= PreparationPhase.EnableLaserRay)
+                {
+                    laserLevel.SetPositionAndRotation(GetLaserSnapPosition(), Quaternion.identity);
+                    SetToolManipulation(laserLevel, false);
+                }
+                else
+                {
+                    SetToolManipulation(laserLevel, true);
+                }
+            }
+
+            if (target >= PreparationPhase.EnableLaserRay && laserSwitch != null)
+            {
+                laserSwitch.gameObject.SetActive(true);
+                if (laserSwitchButton != null)
+                {
+                    laserSwitchButton.enabled = target == PreparationPhase.EnableLaserRay;
+                }
+            }
+        }
+
+        if (target == PreparationPhase.SummonMarkerPen || target == PreparationPhase.MarkDatumPoints)
+        {
+            if (laserRay != null) laserRay.gameObject.SetActive(true);
+            if (laserSwitch != null) laserSwitch.gameObject.SetActive(true);
+            if (markerPen != null)
+            {
+                if (!markerPen.gameObject.activeSelf) markerPen.gameObject.SetActive(true);
+                SetToolManipulation(markerPen, target == PreparationPhase.MarkDatumPoints);
+            }
+
+            EnsureDatumHintMarkers();
+        }
+
+        if (target >= PreparationPhase.SummonMoDou)
+        {
+            if (allDatumMarked)
+            {
+                ClearDatumHintMarkers();
+                SetDatumMarkersVisible(false);
+                SetSnapOriginVisible(false);
+                if (markerPen != null) markerPen.gameObject.SetActive(false);
+                if (laserLevel != null) laserLevel.gameObject.SetActive(false);
+                jiZhunUnlocked = true;
+                SetJiZhunVisible(true);
+            }
+
+            if (moDouRoot != null && !moDouRoot.gameObject.activeSelf)
+            {
+                SetMoDouVisible(true);
+            }
+
+            if (target == PreparationPhase.DrawLines)
+            {
+                if (preparationPhase != PreparationPhase.DrawLines)
+                {
+                    preparationPhase = PreparationPhase.SummonMoDou;
+                    StartDrawing();
+                }
+            }
+            else if (target != PreparationPhase.Completed)
+            {
+                preparationPhase = target;
+            }
+        }
+        else if (target != PreparationPhase.Inactive)
+        {
+            preparationPhase = target;
+        }
+
+        bool stateCompleted = BpfCollabJson.GetBool(stateJson, "completed", false) ||
+                              target == PreparationPhase.Completed;
+        if (stateCompleted)
+        {
+            if (!completed || preparationPhase != PreparationPhase.Completed)
+            {
+                completed = true;
+                preparationPhase = PreparationPhase.Completed;
+                if (finishMessage != null) finishMessage.SetActive(true);
+                CreateJiZhunClone();
+                TexCore_05BackpackController.HideFor(this);
+            }
+        }
+        else if (preparationPhase != PreparationPhase.Completed)
+        {
+            completed = false;
+        }
+
+        TexCore_05BackpackController.RefreshFor(this);
+    }
+
+    public bool TryHandleCollaborationBackpackAction(string action, out string error)
+    {
+        error = string.Empty;
+        if (!stepActive || completed)
+        {
+            error = "draw_step_inactive";
+            return false;
+        }
+
+        if (!string.Equals(action, RequiredBackpackAction, StringComparison.Ordinal))
+        {
+            error = "backpack_action_mismatch";
+            return false;
+        }
+
+        UseBackpackAction(action);
+        return true;
+    }
+
+    public bool TryHandleCollaborationLaserSwitch(out string error)
+    {
+        error = string.Empty;
+        if (!stepActive || completed || preparationPhase != PreparationPhase.EnableLaserRay)
+        {
+            error = "laser_switch_unavailable";
+            return false;
+        }
+
+        HandleLaserSwitchClicked();
+        return true;
+    }
+
+    public bool TryHandleCollaborationLaserSnap(out string error)
+    {
+        error = string.Empty;
+        if (!TryApplyLaserSnap())
+        {
+            error = "laser_snap_unavailable";
+            return false;
+        }
+
+        return true;
+    }
+
+    public bool TryHandleCollaborationMarkDatum(int index, out string error)
+    {
+        error = string.Empty;
+        if (!stepActive || completed || preparationPhase != PreparationPhase.MarkDatumPoints)
+        {
+            error = "datum_phase_inactive";
+            return false;
+        }
+
+        BuildDatumMarks();
+        if (index < 0 || index >= datumMarks.Count)
+        {
+            error = "datum_index_invalid";
+            return false;
+        }
+
+        if (datumMarks[index].marker != null)
+        {
+            error = "datum_already_marked";
+            return false;
+        }
+
+        datumMarks[index].marker = CreateDatumMarker(index, datumMarks[index].position);
+        if (datumMarks.Count != ExpectedDatumMarkCount || datumMarks.Any(value => value.marker == null))
+        {
+            TexCore_05BackpackController.RefreshFor(this);
+            return true;
+        }
+
+        CompleteDatumMarking();
+        return true;
+    }
+
+    public bool TryHandleCollaborationDrawCandidate(Vector3 start, Vector3 end,
+        out bool matched, out string error)
+    {
+        matched = false;
+        error = string.Empty;
+        if (!stepActive || completed || preparationPhase != PreparationPhase.DrawLines)
+        {
+            error = "draw_phase_inactive";
+            return false;
+        }
+
+        int index = segments.FindIndex(value => !value.completed && Matches(value, start, end));
+        if (index < 0)
+        {
+            collaborationErrorSeq++;
+            onIncorrectSegment?.Invoke();
+            if (errorMessage != null)
+            {
+                errorMessage.SetActive(true);
+                errorVisibleUntil = Time.time + 1f;
+            }
+
+            error = "incorrect_segment";
+            return true;
+        }
+
+        matched = true;
+        CommitSegment(index);
+        return true;
+    }
 
     // EnableLaserRay is deliberately excluded: the switch carries the focus
     // there, and two primaries must never compete.
@@ -576,6 +888,23 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
     /// </summary>
     private void CompleteInkRelease(Vector3 start, Vector3 end)
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            string candidate = BpfCollabJson.FromPairs(
+                "sx", start.x.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "sy", start.y.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "sz", start.z.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "ex", end.x.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "ey", end.y.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "ez", end.z.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (BpfCollaborationRequestApi.RequestOperation(
+                    BpfOperationKind.Draw, "M05|DrawSegment", gameObject, candidate, candidate)
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         int index = segments.FindIndex(value => !value.completed && Matches(value, start, end));
         if (index < 0)
         {
@@ -618,7 +947,10 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
         if (finishMessage != null) finishMessage.SetActive(true);
         onAllSegmentsCompleted?.Invoke();
         CreateJiZhunClone();
-        TexCore_M05Progression.CompleteTopic(gameObject);
+        if (!BpfStepAuthority.IsRemoteApplying)
+        {
+            TexCore_M05Progression.CompleteTopic(gameObject);
+        }
     }
 
     private bool Matches(Segment segment, Vector3 start, Vector3 end)
@@ -950,6 +1282,20 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
         }
 
         UpdatePreparation();
+        if (BpfStepAuthority.IsRemoteApplying || BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            // Client 不推进本地阶段；远端应用期间也不做本地标记。
+            if (errorMessage != null && errorMessage.activeSelf && Time.time >= errorVisibleUntil)
+            {
+                errorMessage.SetActive(false);
+            }
+
+            if (!stepActive || preparationPhase != PreparationPhase.DrawLines)
+            {
+                return;
+            }
+        }
+
         EnforceJiZhunVisibility();
         UpdateDatumHintMarkers();
         UpdateMoDouEndpointHighlight();
@@ -1011,6 +1357,15 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
     /// </summary>
     public void UseBackpackAction(string action)
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction("M05", "DrawBackpack", action)
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!stepActive || completed)
         {
             SetLaserSwitchHighlight(false);
@@ -1059,34 +1414,16 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
             return;
         }
 
-        if (preparationPhase == PreparationPhase.SnapLaserLevel && laserLevel != null)
+        // 联机 Client：本地只检测“已靠近/已对准”，阶段推进由 Host 权威广播。
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
         {
-            Vector3 snapPosition = GetLaserSnapPosition();
-            if (Vector3.Distance(laserLevel.position, snapPosition) < laserSnapTolerance)
-            {
-                laserLevel.SetPositionAndRotation(snapPosition, Quaternion.identity);
-                SetToolManipulation(laserLevel, false);
-                if (laserSwitch != null)
-                {
-                    laserSwitch.gameObject.SetActive(true);
-                    // The switch is a deliberate press target, not another
-                    // freely movable tool after the level has snapped.
-                    SetToolManipulation(laserSwitch, false);
-                }
-                // The level body and the switch mesh both stay solid for the
-                // rest of the scene; only the dedicated hit box may answer the
-                // ray while this phase is active.
-                SetLaserSwitchOccludersSuppressed(true);
-                if (laserSwitchButton != null)
-                {
-                    laserSwitchButton.enabled = true;
-                }
-                preparationPhase = PreparationPhase.EnableLaserRay;
-                nextLaserSwitchHintTime = 0f;
-                ShowHint("请按黄色高亮的 polySurface10 开关，开启激光射线。");
-                SetLaserSwitchHighlight(true);
-                TexCore_05BackpackController.Present(this);
-            }
+            UpdateCollaborationClientPreparation();
+            return;
+        }
+
+        if (preparationPhase == PreparationPhase.SnapLaserLevel)
+        {
+            TryApplyLaserSnap();
         }
 
         UpdateLaserSnapGuidance();
@@ -1101,6 +1438,89 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
         {
             MarkNearbyDatumPoints();
         }
+    }
+
+    /// <summary>Host 权威：激光水平仪到位吸附并解锁射线开关。</summary>
+    private bool TryApplyLaserSnap()
+    {
+        if (preparationPhase != PreparationPhase.SnapLaserLevel || laserLevel == null)
+        {
+            return false;
+        }
+
+        Vector3 snapPosition = GetLaserSnapPosition();
+        if (Vector3.Distance(laserLevel.position, snapPosition) >= laserSnapTolerance)
+        {
+            return false;
+        }
+
+        laserLevel.SetPositionAndRotation(snapPosition, Quaternion.identity);
+        SetToolManipulation(laserLevel, false);
+        if (laserSwitch != null)
+        {
+            laserSwitch.gameObject.SetActive(true);
+            SetToolManipulation(laserSwitch, false);
+        }
+
+        SetLaserSwitchOccludersSuppressed(true);
+        if (laserSwitchButton != null)
+        {
+            laserSwitchButton.enabled = true;
+        }
+
+        preparationPhase = PreparationPhase.EnableLaserRay;
+        nextLaserSwitchHintTime = 0f;
+        ShowHint("请按黄色高亮的 polySurface10 开关，开启激光射线。");
+        SetLaserSwitchHighlight(true);
+        TexCore_05BackpackController.Present(this);
+        return true;
+    }
+
+    private void UpdateCollaborationClientPreparation()
+    {
+        if (preparationPhase == PreparationPhase.SnapLaserLevel && laserLevel != null &&
+            Time.unscaledTime >= nextCollaborationSnapRequestTime)
+        {
+            if (Vector3.Distance(laserLevel.position, GetLaserSnapPosition()) < laserSnapTolerance)
+            {
+                nextCollaborationSnapRequestTime = Time.unscaledTime + 0.5f;
+                BpfCollaborationRequestApi.RequestModuleAction("M05", "LaserSnap");
+            }
+        }
+        else if (preparationPhase == PreparationPhase.MarkDatumPoints && markerTip != null &&
+                 laserRay != null && laserRay.gameObject.activeInHierarchy &&
+                 Time.unscaledTime >= nextCollaborationMarkRequestTime)
+        {
+            BuildDatumMarks();
+            for (int i = 0; i < datumMarks.Count; i++)
+            {
+                DatumMark datum = datumMarks[i];
+                if (datum.marker != null) continue;
+                if (Vector3.Distance(markerTip.position, datum.position) < markTolerance)
+                {
+                    lastRequestedDatumIndex = i;
+                    nextCollaborationMarkRequestTime = Time.unscaledTime + 0.4f;
+                    BpfCollaborationRequestApi.RequestModuleAction("M05", "MarkDatum", i.ToString());
+                    break;
+                }
+            }
+        }
+    }
+
+    private void CompleteDatumMarking()
+    {
+        ClearDatumHintMarkers();
+        SetDatumMarkersVisible(false);
+        SetSnapOriginVisible(false);
+        SetToolManipulation(markerPen, false);
+        if (markerPen != null) markerPen.gameObject.SetActive(false);
+        SetToolManipulation(laserLevel, false);
+        if (laserLevel != null) laserLevel.gameObject.SetActive(false);
+        jiZhunUnlocked = true;
+        preparationPhase = PreparationPhase.SummonMoDou;
+        SetJiZhunVisible(true);
+        ShowHint("已完成 8 个点，请召唤墨斗。");
+        TexCore_05BackpackController.Present(this);
     }
 
     private void BeginLaserRayAnimation()
@@ -1194,18 +1614,7 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
 
         // This matches DrawGridV2: once all eight non-origin points are
         // marked, the laser level is removed and the ink line becomes usable.
-        ClearDatumHintMarkers();
-        SetDatumMarkersVisible(false);
-        SetSnapOriginVisible(false);
-        SetToolManipulation(markerPen, false);
-        if (markerPen != null) markerPen.gameObject.SetActive(false);
-        SetToolManipulation(laserLevel, false);
-        if (laserLevel != null) laserLevel.gameObject.SetActive(false);
-        jiZhunUnlocked = true;
-        preparationPhase = PreparationPhase.SummonMoDou;
-        SetJiZhunVisible(true);
-        ShowHint("已完成 8 个点，请召唤墨斗。");
-        TexCore_05BackpackController.Present(this);
+        CompleteDatumMarking();
     }
 
     /// <summary>
@@ -1717,6 +2126,15 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
 
     private void HandleLaserSwitchClicked()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction("M05", "LaserSwitch")
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!stepActive || completed || preparationPhase != PreparationPhase.EnableLaserRay)
         {
             return;
@@ -1727,6 +2145,15 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
 
     private void HandleLaserSwitchSelected(SelectEnterEventArgs args)
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction("M05", "LaserSwitch")
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!stepActive || completed || preparationPhase != PreparationPhase.EnableLaserRay)
         {
             return;
@@ -2322,6 +2749,8 @@ public sealed class TexCore_M05QrPasteStep : TexCore_InteracterBase, ITexCoreUse
     private float lastCompletedTime = -1f;
     private Pair pressing;
     private float pressTimer;
+    private int collaborationPasteLatchPairId = -1;
+    private float nextCollaborationPasteRequestTime;
     private const float CompletionHintDuration = 2.5f;
     private Material targetGuideMaterial;
     private bool targetGuidesCreated;
@@ -2353,6 +2782,125 @@ public sealed class TexCore_M05QrPasteStep : TexCore_InteracterBase, ITexCoreUse
     public string PhaseName => !qrSummoned ? "召唤二维码" : completed ? "贴码完成" : "粘贴二维码";
     public bool IsCompleted => completed;
     public bool FocusesBackpackButton => !qrSummoned;
+    public bool IsStepActive => stepActive;
+    public bool IsQrSummoned => qrSummoned;
+
+    /// <summary>Host 权威状态捕获：是否召唤二维码、25 组配对完成位与完成态。</summary>
+    public string CaptureCollaborationState()
+    {
+        System.Text.StringBuilder mask = new System.Text.StringBuilder();
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            mask.Append(pairs[i].placed ? '1' : '0');
+        }
+
+        return BpfCollabJson.FromPairs(
+            "summoned", qrSummoned ? "True" : "False",
+            "completed", completed ? "True" : "False",
+            "stepActive", stepActive ? "True" : "False",
+            "pairCount", pairs.Count.ToString(),
+            "placedMask", mask.ToString(),
+            "lastId", lastCompletedId.ToString());
+    }
+
+    /// <summary>
+    /// Client 应用 Host 权威二维码配对状态：按位重建已贴位置与当前可操作二维码，
+    /// 不触发本地完成/切题/向 Host 请求。
+    /// </summary>
+    public void ApplyCollaborationState(string stateJson, int stateVersion)
+    {
+        if (string.IsNullOrEmpty(stateJson) || pairs.Count == 0) return;
+        Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
+        if (!map.ContainsKey("summoned")) return;
+
+        bool summoned = BpfCollabJson.GetBool(stateJson, "summoned", false);
+        bool stateCompleted = BpfCollabJson.GetBool(stateJson, "completed", false);
+        string mask = BpfCollabJson.Get(stateJson, "placedMask", string.Empty);
+
+        if (summoned && !qrSummoned)
+        {
+            qrSummoned = true;
+            ActivateRelevantPath(qrContainer, visibilityRoot);
+            ActivateRelevantPath(targetContainer, visibilityRoot);
+            EnsureTargetGuides();
+            SuppressTargetRenderers(true);
+        }
+
+        if (summoned)
+        {
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                bool placed = i < mask.Length && mask[i] == '1';
+                if (placed && !pairs[i].placed)
+                {
+                    CompletePair(pairs[i]);
+                }
+            }
+        }
+
+        if (stateCompleted || (pairs.Count > 0 && PlacedCount == pairs.Count))
+        {
+            if (!completed)
+            {
+                FinishState(false);
+            }
+        }
+        else if (summoned && !completed)
+        {
+            SetPairsVisible(true);
+            SetManipulation(true);
+        }
+
+        collaborationPasteLatchPairId = -1;
+        nextCollaborationPasteRequestTime = 0f;
+        TexCore_05BackpackController.RefreshFor(this);
+    }
+
+    public bool TryHandleCollaborationQrBackpack(string action, out string error)
+    {
+        error = string.Empty;
+        if (!stepActive || completed || qrSummoned ||
+            !string.Equals(action, SummonQrAction, StringComparison.Ordinal))
+        {
+            error = "qr_backpack_unavailable";
+            return false;
+        }
+
+        UseBackpackAction(action);
+        return true;
+    }
+
+    public bool TryHandleCollaborationQrPaste(int requestedPairId, out string error)
+    {
+        error = string.Empty;
+        if (!stepActive || completed)
+        {
+            error = "qr_step_inactive";
+            return false;
+        }
+
+        if (!qrSummoned)
+        {
+            error = "qr_not_summoned";
+            return false;
+        }
+
+        Pair current = CurrentPair;
+        if (current == null)
+        {
+            error = "all_placed";
+            return false;
+        }
+
+        if (requestedPairId >= 0 && current.id != requestedPairId)
+        {
+            error = "wrong_pair_order";
+            return false;
+        }
+
+        CompletePair(current);
+        return true;
+    }
 
     /// <summary>
     /// Full QR status for the panel: which code is current, what has to happen
@@ -2466,6 +3014,15 @@ public sealed class TexCore_M05QrPasteStep : TexCore_InteracterBase, ITexCoreUse
     /// </summary>
     public void UseBackpackAction(string action)
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction("M05", "QrBackpack", action)
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!stepActive || completed || qrSummoned ||
             !string.Equals(action, SummonQrAction, StringComparison.Ordinal))
         {
@@ -2723,10 +3280,19 @@ public sealed class TexCore_M05QrPasteStep : TexCore_InteracterBase, ITexCoreUse
 
         if (PlacedCount == pairs.Count && pairs.Count > 0)
         {
-            userCompleted = true;
-            FinishState(true);
+            bool remoteApplying = BpfStepAuthority.IsRemoteApplying;
+            if (!remoteApplying)
+            {
+                userCompleted = true;
+            }
+
+            FinishState(!remoteApplying);
             onAllPairsCompleted?.Invoke();
-            TexCore_M05Progression.CompleteTopic(gameObject);
+            if (!remoteApplying)
+            {
+                TexCore_M05Progression.CompleteTopic(gameObject);
+            }
+
             return;
         }
 
@@ -3038,6 +3604,13 @@ public sealed class TexCore_M05QrPasteStep : TexCore_InteracterBase, ITexCoreUse
             return;
         }
 
+        // 联机 Client：本地检测“对准并压平”，满足后请求 Host 权威配对。
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            UpdateCollaborationClientPressState();
+            return;
+        }
+
         Pair current = CurrentPair;
         bool aligned = current != null && current.manipulator != null &&
                        current.manipulator.isSelected && IsAligned(current);
@@ -3078,6 +3651,52 @@ public sealed class TexCore_M05QrPasteStep : TexCore_InteracterBase, ITexCoreUse
         pressTimer = 0f;
         CompletePair(current);
         ShowPopup($"已贴附：{PlacedCount}/{pairs.Count}");
+    }
+
+    private void UpdateCollaborationClientPressState()
+    {
+        Pair current = CurrentPair;
+        bool aligned = current != null && current.manipulator != null &&
+                       current.manipulator.isSelected && IsAligned(current);
+        if (!aligned)
+        {
+            if (pressing != null)
+            {
+                pressTimer -= Time.deltaTime * 2f;
+                if (pressTimer <= 0f)
+                {
+                    pressing = null;
+                    pressTimer = 0f;
+                }
+            }
+
+            return;
+        }
+
+        if (pressing != current)
+        {
+            pressing = current;
+            pressTimer = 0f;
+            ShowPopup($"已对准，请把手停在这里压平 {PressSeconds:0.0} 秒。");
+        }
+
+        pressTimer += Time.deltaTime;
+        if (pressTimer < PressSeconds)
+        {
+            return;
+        }
+
+        pressing = null;
+        pressTimer = 0f;
+        if (collaborationPasteLatchPairId == current.id &&
+            Time.unscaledTime < nextCollaborationPasteRequestTime)
+        {
+            return;
+        }
+
+        collaborationPasteLatchPairId = current.id;
+        nextCollaborationPasteRequestTime = Time.unscaledTime + 1f;
+        BpfCollaborationRequestApi.RequestModuleAction("M05", "QrPaste", current.id.ToString());
     }
 
     private static void ShowPopup(string text)
@@ -3161,6 +3780,12 @@ public sealed class TexCore_M05CompletionGateStep : TexCore_InteracterBase, ITex
     public void TryComplete()
     {
         if (!stepActive || completed || draw == null || qr == null)
+        {
+            return;
+        }
+
+        // 模块完成/切题由 Host 权威驱动；Client 只应用 TopicState。
+        if (BpfStepAuthority.IsRemoteApplying || !BpfStepAuthority.IsAuthorityForFlow())
         {
             return;
         }

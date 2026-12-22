@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// 09 拆钉步骤的“最近固定钉”分配器：8 颗固定钉可以任意顺序拆卸，每个拆钉步骤
@@ -32,6 +33,106 @@ public sealed class TexCore_M09DrillNearestScrew : MonoBehaviour
     private readonly List<TexCore_OrderedPlacementStep> staleAssignments =
         new List<TexCore_OrderedPlacementStep>();
     private bool configured;
+    private bool collaborationSynced;
+
+    /// <summary>Host 捕获当前拆钉步骤 → 固定钉吸附点分配（Client 按 Host 权威显示）。</summary>
+    public string CaptureCollaborationState()
+    {
+        if (!configured) Configure();
+        if (!configured) return string.Empty;
+        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+        for (int i = 0; i < drillSteps.Length; i++)
+        {
+            Transform snap;
+            if (drillSteps[i] != null && assignment.TryGetValue(drillSteps[i], out snap) && snap != null)
+            {
+                if (sb.Length > 0) sb.Append(';');
+                sb.Append(i).Append('=').Append(snap.name);
+            }
+        }
+
+        return BpfCollabJson.FromPairs(
+            "assignments", sb.ToString(),
+            "activeIndex", FindActiveStepIndex().ToString(),
+            "stepCount", drillSteps.Length.ToString());
+    }
+
+    /// <summary>Client 应用 Host 权威拆钉分配，不重新按本机距离计算。</summary>
+    public void ApplyCollaborationState(string stateJson, int stateVersion)
+    {
+        if (string.IsNullOrEmpty(stateJson)) return;
+        if (!configured) Configure();
+        if (!configured) return;
+
+        Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
+        if (!map.ContainsKey("assignments")) return;
+
+        assignment.Clear();
+        string raw = BpfCollabJson.Get(stateJson, "assignments", string.Empty);
+        if (!string.IsNullOrEmpty(raw))
+        {
+            string[] pairs = raw.Split(';');
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                string pair = pairs[i];
+                int separator = pair.IndexOf('=');
+                int stepIndex;
+                if (separator <= 0 || !int.TryParse(pair.Substring(0, separator), out stepIndex))
+                {
+                    continue;
+                }
+
+                string snapName = pair.Substring(separator + 1);
+                if (stepIndex < 0 || stepIndex >= drillSteps.Length || drillSteps[stepIndex] == null)
+                {
+                    continue;
+                }
+
+                Transform snap = FindSnapByName(snapName);
+                if (snap != null)
+                {
+                    assignment[drillSteps[stepIndex]] = snap;
+                    // 同步目标与指引，让本机看到与 Host 相同的固定钉。
+                    GameObject screw = FindScrew(snap.name);
+                    TexCore_StepObjectState state = stepStates[stepIndex];
+                    if (state != null)
+                    {
+                        GameObject drill = drillSteps[stepIndex].InteractionSource;
+                        state.Configure(
+                            new[] { drill, snap.gameObject, screw },
+                            null,
+                            null,
+                            new[] { snap.gameObject, screw },
+                            new[] { screw },
+                            new[] { snap.gameObject });
+                    }
+
+                    drillSteps[stepIndex].RetargetFromRuntime(snap);
+                }
+            }
+        }
+
+        collaborationSynced = true;
+        int activeIndex = BpfCollabJson.GetInt(stateJson, "activeIndex", FindActiveStepIndex());
+        ApplyAssignments(activeIndex);
+    }
+
+    private Transform FindSnapByName(string snapName)
+    {
+        if (string.IsNullOrEmpty(snapName)) return null;
+        if (authoredSnaps != null)
+        {
+            for (int i = 0; i < authoredSnaps.Length; i++)
+            {
+                if (authoredSnaps[i] != null && authoredSnaps[i].name == snapName)
+                {
+                    return authoredSnaps[i];
+                }
+            }
+        }
+
+        return snapRoot != null ? snapRoot.Find(snapName) : null;
+    }
 
     /// <summary>
     /// 本步骤实际会去拆的固定钉吸附点；未分配或已完成重新进入时返回 null。
@@ -79,7 +180,14 @@ public sealed class TexCore_M09DrillNearestScrew : MonoBehaviour
 
     private void LateUpdate()
     {
-        if (!configured)
+        if (!configured || BpfStepAuthority.IsRemoteApplying)
+        {
+            return;
+        }
+
+        // Client 完全跟随 Host 的分配结果，不按本机钻头位置另算一套；
+        // 快照尚未到达时保持原始绑定，避免本地先算出与 Host 不一致的分配。
+        if (BpfCollaborationRequestApi.IsPlayingClient())
         {
             return;
         }

@@ -53,6 +53,7 @@ namespace Bpf.Networking
         private static ulong nextRuntimeInstanceId;
         private static ulong nextRequestId;
         private static float nextTickTime;
+        private static bool snapshotRequestedOnce;
 
         // ------------------------------------------------------------ 会话与注册
 
@@ -62,6 +63,7 @@ namespace Bpf.Networking
             nextRuntimeInstanceId = 0;
             nextRequestId = 0;
             nextTickTime = 0f;
+            snapshotRequestedOnce = false;
             PendingSpawns.Clear();
             KnownInstances.Clear();
             HandledRequests.Clear();
@@ -145,21 +147,37 @@ namespace Bpf.Networking
                 return true;
             }
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null && !runtime.ClientSnapshotReady)
+            {
+                NotifyBlocked("正在同步房间状态，请稍候");
+                return true;
+            }
+
+            string nodeName = controller != null && !string.IsNullOrEmpty(controller.NetworkNodeNameForCollaboration)
+                ? controller.NetworkNodeNameForCollaboration
+                : BpfStepAuthority.ActiveNodeName();
+            string topicName = controller != null && !string.IsNullOrEmpty(controller.NetworkTopicNameForCollaboration)
+                ? controller.NetworkTopicNameForCollaboration
+                : BpfStepAuthority.ActiveTopicName();
+            string moduleKey = nodeName == BpfCollaborationScope.M07 ? "M07" : "M06";
+
             BpfRackSpawnRequestPayload payload = new BpfRackSpawnRequestPayload
             {
                 requestId = ++nextRequestId,
-                nodeName = new FixedString64Bytes(
-                    controller != null ? controller.NetworkNodeName : BpfStepAuthority.ActiveNodeName()),
-                topicName = new FixedString64Bytes(
-                    controller != null ? controller.NetworkTopicName : BpfStepAuthority.ActiveTopicName()),
-                itemKey = new FixedString64Bytes(itemKey),
+                nodeName = BpfCollabText.To64(nodeName),
+                topicName = BpfCollabText.To64(topicName),
+                itemKey = BpfCollabText.To64(itemKey),
                 stepIndex = controller != null ? controller.ActiveStepIndex : -1,
                 tool = tool,
+                requestSeq = runtime != null ? runtime.NextClientRequestSeq() : 0,
+                expectedStateVersion = runtime != null ? runtime.AppliedStateVersion : 0,
+                actionKey = BpfCollabText.To64(moduleKey + "|RackSpawn|" + itemKey),
             };
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
+                using (FastBufferWriter writer = new FastBufferWriter(1024, Allocator.Temp))
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(
@@ -167,7 +185,7 @@ namespace Bpf.Networking
                 }
 
                 BpfNetLog.Info(LogTag, "spawn_requested",
-                    "已请求召唤 " + itemKey + "（requestId=" + payload.requestId + "）");
+                    "已请求召唤 " + itemKey + "（seq=" + payload.requestSeq + "）");
             }
             catch (System.Exception e)
             {
@@ -258,20 +276,36 @@ namespace Bpf.Networking
                 return true;
             }
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null && !runtime.ClientSnapshotReady)
+            {
+                NotifyBlocked("正在同步房间状态，请稍候");
+                return true;
+            }
+
+            string nodeName = controller != null && !string.IsNullOrEmpty(controller.NetworkNodeNameForCollaboration)
+                ? controller.NetworkNodeNameForCollaboration
+                : BpfStepAuthority.ActiveNodeName();
+            string topicName = controller != null && !string.IsNullOrEmpty(controller.NetworkTopicNameForCollaboration)
+                ? controller.NetworkTopicNameForCollaboration
+                : BpfStepAuthority.ActiveTopicName();
+            string moduleKey = nodeName == BpfCollaborationScope.M07 ? "M07" : "M06";
+
             BpfRackPlacementRequestPayload payload = new BpfRackPlacementRequestPayload
             {
                 runtimeInstanceId = interactable.RuntimeInstanceId,
                 id = BpfObjectIds.For(interactable.gameObject),
-                nodeName = new FixedString64Bytes(
-                    controller != null ? controller.NetworkNodeName : BpfStepAuthority.ActiveNodeName()),
-                topicName = new FixedString64Bytes(
-                    controller != null ? controller.NetworkTopicName : BpfStepAuthority.ActiveTopicName()),
+                nodeName = BpfCollabText.To64(nodeName),
+                topicName = BpfCollabText.To64(topicName),
                 stepIndex = interactable.StepIndex,
+                requestSeq = runtime != null ? runtime.NextClientRequestSeq() : 0,
+                expectedStateVersion = runtime != null ? runtime.AppliedStateVersion : 0,
+                actionKey = BpfCollabText.To64(moduleKey + "|RackPlacement"),
             };
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(512, Allocator.Temp))
+                using (FastBufferWriter writer = new FastBufferWriter(1024, Allocator.Temp))
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(
@@ -481,14 +515,18 @@ namespace Bpf.Networking
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(16, Allocator.Temp))
+                BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+                using (FastBufferWriter writer = new FastBufferWriter(32, Allocator.Temp))
                 {
                     writer.WriteValueSafe(manager.LocalClientId);
+                    writer.WriteValueSafe(runtime != null ? runtime.AppliedStateVersion : 0);
+                    writer.WriteValueSafe(snapshotRequestedOnce);
                     BpfNetSend.ToHostOrAll(
                         manager, BpfNetMessage.SessionSnapshotRequest, writer,
                         NetworkDelivery.Reliable);
                 }
 
+                snapshotRequestedOnce = true;
                 BpfNetLog.Info(LogTag, "snapshot_requested", "进入业务场景后补拉会话快照");
             }
             catch (System.Exception e)
@@ -577,6 +615,49 @@ namespace Bpf.Networking
                 return;
             }
 
+            string itemKey = payload.itemKey.ToString();
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (payload.requestSeq > 0 && runtime != null)
+            {
+                runtime.SyncHostStateIfNeeded();
+                BpfRequestEnvelope envelope = new BpfRequestEnvelope
+                {
+                    SenderClientId = senderClientId,
+                    RequestSeq = payload.requestSeq,
+                    ExpectedStateVersion = payload.expectedStateVersion,
+                    Operation = BpfOperationKind.ModuleAction,
+                    ActionKey = payload.actionKey.ToString(),
+                    NodeName = payload.nodeName.ToString(),
+                    TopicName = payload.topicName.ToString(),
+                    StepIndex = payload.stepIndex,
+                    InputData = itemKey,
+                    SpecialState = payload.tool ? "tool" : "part",
+                };
+
+                BpfRequestOutcome outcome = runtime.EvaluateHostClientRequest(envelope, req =>
+                {
+                    TexCore_RackAssemblyController controller = FindSpawnController(
+                        payload.nodeName.ToString(), payload.topicName.ToString(),
+                        payload.stepIndex, itemKey, payload.tool);
+                    if (controller == null)
+                    {
+                        return BpfAuthorityExecutionResult.Reject("当前步骤不接受" + itemKey);
+                    }
+
+                    bool spawned = controller.SpawnFromNetworkRequest(itemKey, payload.tool);
+                    return spawned
+                        ? BpfAuthorityExecutionResult.Ok(true, itemKey)
+                        : BpfAuthorityExecutionResult.Reject("生成失败");
+                });
+
+                SendSpawnResult(manager, senderClientId, payload.requestId, outcome.Accepted,
+                    outcome.Accepted ? string.Empty : outcome.Reason);
+                BpfNetLog.Info(LogTag, "spawn_request_evaluated",
+                    "clientId=" + senderClientId + " 召唤 " + itemKey + " seq=" + payload.requestSeq
+                    + " accepted=" + outcome.Accepted + (outcome.IsDuplicate ? " (duplicate)" : string.Empty));
+                return;
+            }
+
             if (!MarkRequestHandled(senderClientId, payload.requestId))
             {
                 BpfNetLog.Warning(LogTag, "spawn_request_duplicate",
@@ -584,19 +665,18 @@ namespace Bpf.Networking
                 return;
             }
 
-            string itemKey = payload.itemKey.ToString();
-            TexCore_RackAssemblyController controller = FindSpawnController(
+            TexCore_RackAssemblyController legacyController = FindSpawnController(
                 payload.nodeName.ToString(), payload.topicName.ToString(),
                 payload.stepIndex, itemKey, payload.tool);
 
-            if (controller == null)
+            if (legacyController == null)
             {
                 SendSpawnResult(manager, senderClientId, payload.requestId, false,
                     "当前步骤不接受" + itemKey);
                 return;
             }
 
-            bool ok = controller.SpawnFromNetworkRequest(itemKey, payload.tool);
+            bool ok = legacyController.SpawnFromNetworkRequest(itemKey, payload.tool);
             SendSpawnResult(manager, senderClientId, payload.requestId, ok,
                 ok ? string.Empty : "生成失败");
 
@@ -698,44 +778,99 @@ namespace Bpf.Networking
                 return;
             }
 
-            TexCore_RackAssemblyController controller = FindEntityController(
-                payload.runtimeInstanceId, payload.nodeName.ToString(),
-                payload.topicName.ToString(), payload.stepIndex);
-
-            TexCore_RackAssemblyInteractable item = null;
-            if (controller != null)
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (payload.requestSeq > 0 && runtime != null)
             {
-                GameObject go = payload.runtimeInstanceId != 0
-                    ? controller.FindSpawnedObject(payload.runtimeInstanceId)
-                    : null;
-
-                // 完成后的整架对象是预置场景对象（实例 ID 为 0），按静态 ID 匹配。
-                if (go == null && payload.runtimeInstanceId == 0
-                    && controller.CompleteAssemblyView != null)
+                runtime.SyncHostStateIfNeeded();
+                BpfRequestEnvelope envelope = new BpfRequestEnvelope
                 {
-                    GameObject assembly = controller.CompleteAssemblyView.gameObject;
-                    if (BpfObjectIds.For(assembly).Equals(payload.id))
+                    SenderClientId = senderClientId,
+                    RequestSeq = payload.requestSeq,
+                    ExpectedStateVersion = payload.expectedStateVersion,
+                    Operation = BpfOperationKind.Placement,
+                    ActionKey = payload.actionKey.ToString(),
+                    NodeName = payload.nodeName.ToString(),
+                    TopicName = payload.topicName.ToString(),
+                    StepIndex = payload.stepIndex,
+                    ObjectId = payload.id,
+                    InputData = payload.runtimeInstanceId.ToString(),
+                };
+
+                BpfRequestOutcome outcome = runtime.EvaluateHostClientRequest(envelope, req =>
+                {
+                    TexCore_RackAssemblyController controller = FindEntityController(
+                        payload.runtimeInstanceId, payload.nodeName.ToString(),
+                        payload.topicName.ToString(), payload.stepIndex);
+                    TexCore_RackAssemblyInteractable item = ResolvePlacementItem(controller, payload);
+                    if (item == null)
                     {
-                        go = assembly;
+                        return BpfAuthorityExecutionResult.Reject("placement_target_missing");
                     }
+
+                    return controller.TryCompleteTargetFromNetwork(item)
+                        ? BpfAuthorityExecutionResult.Ok(true, payload.runtimeInstanceId.ToString())
+                        : BpfAuthorityExecutionResult.Reject("placement_rejected");
+                });
+
+                if (!outcome.Accepted && !outcome.IsDuplicate)
+                {
+                    SendPlacementRejected(manager, senderClientId, payload);
                 }
 
-                item = go != null ? go.GetComponent<TexCore_RackAssemblyInteractable>() : null;
+                BpfNetLog.Info(LogTag, "placement_request_evaluated",
+                    "clientId=" + senderClientId + " seq=" + payload.requestSeq
+                    + " accepted=" + outcome.Accepted + (outcome.IsDuplicate ? " (duplicate)" : string.Empty));
+                return;
             }
 
-            if (item == null)
+            TexCore_RackAssemblyController legacyController = FindEntityController(
+                payload.runtimeInstanceId, payload.nodeName.ToString(),
+                payload.topicName.ToString(), payload.stepIndex);
+            TexCore_RackAssemblyInteractable legacyItem = ResolvePlacementItem(legacyController, payload);
+
+            if (legacyItem == null)
             {
                 BpfNetLog.Warning(LogTag, "placement_target_missing",
                     "找不到放置目标 #" + payload.runtimeInstanceId + "（sender=" + senderClientId + "）");
                 return;
             }
 
-            if (controller.TryCompleteTargetFromNetwork(item))
+            if (legacyController.TryCompleteTargetFromNetwork(legacyItem))
             {
                 return; // 成功路径已由 TryCompleteTargetLocal 广播 accepted=true
             }
 
-            // 校验失败：回一条拒绝结果，客户端据此提示，不本地推进。
+            SendPlacementRejected(manager, senderClientId, payload);
+        }
+
+        private static TexCore_RackAssemblyInteractable ResolvePlacementItem(
+            TexCore_RackAssemblyController controller, in BpfRackPlacementRequestPayload payload)
+        {
+            if (controller == null)
+            {
+                return null;
+            }
+
+            GameObject go = payload.runtimeInstanceId != 0
+                ? controller.FindSpawnedObject(payload.runtimeInstanceId)
+                : null;
+
+            // 完成后的整架对象是预置场景对象（实例 ID 为 0），按静态 ID 匹配。
+            if (go == null && payload.runtimeInstanceId == 0 && controller.CompleteAssemblyView != null)
+            {
+                GameObject assembly = controller.CompleteAssemblyView.gameObject;
+                if (BpfObjectIds.For(assembly).Equals(payload.id))
+                {
+                    go = assembly;
+                }
+            }
+
+            return go != null ? go.GetComponent<TexCore_RackAssemblyInteractable>() : null;
+        }
+
+        private static void SendPlacementRejected(NetworkManager manager, ulong senderClientId,
+            in BpfRackPlacementRequestPayload payload)
+        {
             BpfRackPlacementResultPayload rejected = new BpfRackPlacementResultPayload
             {
                 runtimeInstanceId = payload.runtimeInstanceId,

@@ -133,17 +133,23 @@ namespace Bpf.Networking
 
             // ---------------------------------------------------------- P5 点击桥接
             int countBeforeClick = BpfObjectStateRegistry.Count;
+            int clickExecutedBefore = BpfTexCoreNetworkBridge.ClickExecuted;
             TexCore_BusinessManager.OnClick(clickObj, gameObject.scene.name);
-            BpfObjectStateRegistry.TryGet(
-                new BpfObjectId(gameObject.scene.name, ClickObjectName), out BpfObjectState clicked);
-            Check("P5 Host 点击放行入占用表",
-                clicked.used && clicked.ownerClientId == nm.LocalClientId,
-                "used=" + clicked.used + " owner=" + clicked.ownerClientId);
+            yield return null;
+            int clickExecutedDelta = BpfTexCoreNetworkBridge.ClickExecuted - clickExecutedBefore;
+            bool clickedUsed = BpfObjectStateRegistry.TryGet(
+                new BpfObjectId(gameObject.scene.name, ClickObjectName), out BpfObjectState clicked)
+                && clicked.used;
+            // 协议 v5 一次性点击：Host 放行执行后立即释放占用，不把对象永久锁住。
+            Check("P5 Host 点击放行执行且不保留占用",
+                clickExecutedDelta == 1 && !clickedUsed,
+                "executedDelta=" + clickExecutedDelta + " used=" + clickedUsed);
 
-            yield return new WaitForSeconds(0.7f); // 0.5s 镜像周期
-            bool mirrorRoundTrip = ReadBridgeFlag("hasRemoteTopicState");
-            Check("P5 面板状态镜像回环（本机客户端收到）", mirrorRoundTrip,
-                "hasRemoteTopicState=" + mirrorRoundTrip);
+            yield return new WaitForSeconds(0.7f);
+            bool runtimeReady = BpfCollaborationRuntime.Instance != null
+                && BpfCollaborationRuntime.Instance.Authority != null;
+            Check("P5 协作权威运行时已接管状态同步", runtimeReady,
+                "runtime=" + (BpfCollaborationRuntime.Instance != null));
 
             // ---------------------------------------------------------- P6 抓取
             bool grabAccepted = grabObj.BeginLocalGrab();

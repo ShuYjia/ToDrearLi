@@ -131,20 +131,24 @@ namespace Bpf.Networking
             BpfObjectStateRegistry.TryGet(clickId, out BpfObjectState afterClick);
             int executedDelta = BpfTexCoreNetworkBridge.ClickExecuted - executedBefore;
             int rejectedDelta = BpfTexCoreNetworkBridge.ClickRejected - rejectedBefore;
-            Check("C5 客户端点击请求入占用表（owner=请求方）",
-                afterClick.used && afterClick.ownerClientId == ClientA,
-                "used=" + afterClick.used + " owner=" + afterClick.ownerClientId);
+            // 协议 v5 一次性点击：代执行完成后立即释放对象，不保留占用。
+            Check("C5 客户端一次性点击执行后释放占用",
+                !afterClick.used, "used=" + afterClick.used + " owner=" + afterClick.ownerClientId);
             Check("C5 Host 代执行放行了一次（重入抑制生效）", executedDelta == 1,
                 "executedDelta=" + executedDelta);
             Check("C5 代执行过程没有误拒", rejectedDelta == 0, "rejectedDelta=" + rejectedDelta);
 
-            // ---------------------------------------------------------- C6 业务点击冲突
+            // ---------------------------------------------------------- C6 释放后可再次点击
+            int executedBefore2 = BpfTexCoreNetworkBridge.ClickExecuted;
+            int rejectedBefore2 = BpfTexCoreNetworkBridge.ClickRejected;
             SendBusinessClickRequest(ClientB, clickId);
             yield return null;
             BpfObjectStateRegistry.TryGet(clickId, out BpfObjectState afterClick2);
-            Check("C6 第二个客户端点击已占用对象被拒，占用表不变",
-                afterClick2.used && afterClick2.ownerClientId == ClientA,
-                "owner=" + afterClick2.ownerClientId);
+            int executedDelta2 = BpfTexCoreNetworkBridge.ClickExecuted - executedBefore2;
+            int rejectedDelta2 = BpfTexCoreNetworkBridge.ClickRejected - rejectedBefore2;
+            Check("C6 一次性点击释放后另一客户端可继续执行",
+                !afterClick2.used && executedDelta2 == 1 && rejectedDelta2 == 0,
+                "used=" + afterClick2.used + " executed=" + executedDelta2 + " rejected=" + rejectedDelta2);
 
             // ---------------------------------------------------------- C7 阶段门
             if (session != null)
