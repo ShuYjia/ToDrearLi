@@ -79,6 +79,10 @@ namespace Bpf.Networking
                 BpfNetMessage.RackPlacementRequest, BpfRackAssemblyNetwork.HandlePlacementRequest);
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.RackPlacementResult, BpfRackAssemblyNetwork.HandlePlacementResult);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.BusinessResult, BpfTexCoreNetworkBridge.HandleBusinessResult);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.CollaborationState, BpfTexCoreNetworkBridge.HandleCollaborationState);
 
             registered = true;
             BpfNetLog.Info(LogTag, "handlers_registered",

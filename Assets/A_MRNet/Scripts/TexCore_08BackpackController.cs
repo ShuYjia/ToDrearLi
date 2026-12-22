@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Bpf.Networking;
 using MixedReality.Toolkit.UX;
 using TMPro;
 using UnityEngine;
@@ -54,6 +55,11 @@ public sealed class TexCore_08BackpackController : MonoBehaviour
     private Material entryGuidanceMaterial;
 
     public IReadOnlyList<Entry> Entries => entries;
+
+    public string ActiveKey => activeKey ?? string.Empty;
+
+    public bool IsActiveSourceSummoned =>
+        sourceWasSummoned && activeSource != null && activeSource.activeInHierarchy;
 
     /// <summary>
     /// The chapter panel this controller drives. Exposed so scene migration
@@ -178,8 +184,72 @@ public sealed class TexCore_08BackpackController : MonoBehaviour
     public void SummonWifiAntenna() => Summon("WiFi天线");
     public void SummonPowerPlug() => Summon("电源插头");
 
+    /// <summary>Host 权威执行：校验当前步骤需要的物品后召唤。</summary>
+    public bool TryHandleCollaborationSummon(string key, out string error)
+    {
+        error = string.Empty;
+        if (!string.Equals(activeKey, key, StringComparison.Ordinal))
+        {
+            error = "summon_not_required";
+            return false;
+        }
+
+        Entry entry = entries.FirstOrDefault(value => value != null && value.key == key);
+        if (entry == null || entry.source == null)
+        {
+            error = "summon_source_missing";
+            return false;
+        }
+
+        Summon(key);
+        return true;
+    }
+
+    /// <summary>Client 应用 Host 权威召唤状态，只激活本地副本与按钮状态。</summary>
+    public void ApplyCollaborationSummonState(string remoteActiveKey, string summonedKey)
+    {
+        if (!string.IsNullOrEmpty(remoteActiveKey))
+        {
+            activeKey = remoteActiveKey;
+        }
+
+        if (string.IsNullOrEmpty(summonedKey) || summonedKey != activeKey)
+        {
+            waitingForSummon = true;
+            sourceWasSummoned = false;
+            ApplyButtonState();
+            return;
+        }
+
+        Entry entry = entries.FirstOrDefault(value => value != null && value.key == summonedKey);
+        if (entry == null || entry.source == null)
+        {
+            return;
+        }
+
+        activeSource = activeSource != null ? activeSource : entry.source;
+        waitingForSummon = false;
+        sourceWasSummoned = true;
+        if (!entry.source.activeSelf)
+        {
+            ActivateSource(entry.source);
+        }
+
+        ShowHint($"已从背包取出{summonedKey}");
+        ApplyButtonState();
+    }
+
     public void Summon(string key)
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction("M08", "Summon", key)
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!string.Equals(activeKey, key, StringComparison.Ordinal))
         {
             ShowHint($"当前步骤不需要{key}");

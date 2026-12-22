@@ -72,6 +72,13 @@ namespace Bpf.Networking
         public const string RackPlacementRequest = "bpf/rack_placement_request";
         /// <summary>Host 权威放置结果（Host -> Client）。</summary>
         public const string RackPlacementResult = "bpf/rack_placement_result";
+
+        /// <summary>
+        /// 协议 v5 模块专用协作状态（Host -> 全员 / 晚加入快照分片）。
+        /// 与 TopicState 配合使用：TopicState 负责面板级状态，本消息负责节点/模块
+        /// 专用子状态（绘制、贴码、螺丝、配网检查点、工作流等）。
+        /// </summary>
+        public const string CollaborationState = "bpf/collab_state";
     }
 
     public struct BpfRackSpawnRequestPayload : INetworkSerializable
@@ -83,6 +90,11 @@ namespace Bpf.Networking
         public int stepIndex;
         public bool tool;
 
+        // 协议 v5：统一请求序号/权威版本与动作键。
+        public uint requestSeq;
+        public int expectedStateVersion;
+        public FixedString64Bytes actionKey;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref requestId);
@@ -91,6 +103,9 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref itemKey);
             serializer.SerializeValue(ref stepIndex);
             serializer.SerializeValue(ref tool);
+            serializer.SerializeValue(ref requestSeq);
+            serializer.SerializeValue(ref expectedStateVersion);
+            serializer.SerializeValue(ref actionKey);
         }
     }
 
@@ -167,6 +182,11 @@ namespace Bpf.Networking
         public FixedString64Bytes topicName;
         public int stepIndex;
 
+        // 协议 v5：统一请求序号/权威版本与动作键。
+        public uint requestSeq;
+        public int expectedStateVersion;
+        public FixedString64Bytes actionKey;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref runtimeInstanceId);
@@ -174,6 +194,9 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref nodeName);
             serializer.SerializeValue(ref topicName);
             serializer.SerializeValue(ref stepIndex);
+            serializer.SerializeValue(ref requestSeq);
+            serializer.SerializeValue(ref expectedStateVersion);
+            serializer.SerializeValue(ref actionKey);
         }
     }
 
@@ -328,6 +351,25 @@ namespace Bpf.Networking
         /// </summary>
         public FixedString512Bytes targetPath;
 
+        // ---- 协议 v5 协作字段 ----
+        /// <summary>每端每会话从 1 单调递增；Host 按发送者去重与拒绝过期包。</summary>
+        public uint requestSeq;
+
+        /// <summary>发起时本端已知的权威状态版本（全局流程操作要求精确匹配）。</summary>
+        public int expectedStateVersion;
+
+        /// <summary>BpfOperationKind 的字节值。</summary>
+        public byte operation;
+
+        /// <summary>动作键（如模块 Key、按钮/步骤名、检查点等）。</summary>
+        public FixedString64Bytes actionKey;
+
+        /// <summary>表单键值对 / 文本输入值。</summary>
+        public FixedString512Bytes inputData;
+
+        /// <summary>专用步骤操作参数或候选几何（JSON/键值文本，逻辑上限 2048 字节）。</summary>
+        public FixedString4096Bytes specialState;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref clientId);
@@ -336,6 +378,12 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref topicName);
             serializer.SerializeValue(ref stepIndex);
             serializer.SerializeValue(ref targetPath);
+            serializer.SerializeValue(ref requestSeq);
+            serializer.SerializeValue(ref expectedStateVersion);
+            serializer.SerializeValue(ref operation);
+            serializer.SerializeValue(ref actionKey);
+            serializer.SerializeValue(ref inputData);
+            serializer.SerializeValue(ref specialState);
         }
     }
 
@@ -359,6 +407,19 @@ namespace Bpf.Networking
         /// <summary>已选答案 / 已完成步骤，用 '|' 连接。空串表示没有选择。</summary>
         public FixedString512Bytes selection;
 
+        // ---- 协议 v5 字段 ----
+        /// <summary>Host 权威状态版本；0 表示兼容旧发送方（仅测试/迁移）。</summary>
+        public int stateVersion;
+
+        /// <summary>是否为晚加入/重连完整快照中的题目状态。</summary>
+        public bool isSnapshot;
+
+        /// <summary>表单字段键值对（JSON 对象字符串，值一律为字符串）。</summary>
+        public FixedString512Bytes formValues;
+
+        /// <summary>当前模块/题目的专用状态（JSON 对象字符串）。</summary>
+        public FixedString4096Bytes specialState;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref epoch);
@@ -369,6 +430,62 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref topicName);
             serializer.SerializeValue(ref nodeName);
             serializer.SerializeValue(ref selection);
+            serializer.SerializeValue(ref stateVersion);
+            serializer.SerializeValue(ref isSnapshot);
+            serializer.SerializeValue(ref formValues);
+            serializer.SerializeValue(ref specialState);
+        }
+    }
+
+    /// <summary>
+    /// 协议 v5：统一操作结果（Host -> 请求方）。失败时 reason 给用户/诊断原因，
+    /// 成功且需要携带模块结果时 authoritativeState 为权威状态摘要。
+    /// </summary>
+    public struct BpfBusinessResultPayload : INetworkSerializable
+    {
+        public uint requestSeq;
+        public byte operation;
+        public bool accepted;
+        public int stateVersion;
+        public FixedString128Bytes reason;
+        public FixedString4096Bytes authoritativeState;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref requestSeq);
+            serializer.SerializeValue(ref operation);
+            serializer.SerializeValue(ref accepted);
+            serializer.SerializeValue(ref stateVersion);
+            serializer.SerializeValue(ref reason);
+            serializer.SerializeValue(ref authoritativeState);
+        }
+    }
+
+    /// <summary>
+    /// 协议 v5：模块专用协作状态（Host -> 全员 / 晚加入快照分片）。
+    /// stateJson 以 4KB 为上限分片；同一 snapshotId 的连续 index 收齐后才应用。
+    /// </summary>
+    public struct BpfCollaborationStatePayload : INetworkSerializable
+    {
+        public int stateVersion;
+        public FixedString64Bytes snapshotId;
+        public int snapshotIndex;
+        public int snapshotCount;
+        public FixedString64Bytes nodeName;
+        public FixedString64Bytes moduleKey;
+        public FixedString4096Bytes stateJson;
+        public bool isSnapshotPart;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref stateVersion);
+            serializer.SerializeValue(ref snapshotId);
+            serializer.SerializeValue(ref snapshotIndex);
+            serializer.SerializeValue(ref snapshotCount);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref moduleKey);
+            serializer.SerializeValue(ref stateJson);
+            serializer.SerializeValue(ref isSnapshotPart);
         }
     }
 
@@ -396,11 +513,19 @@ namespace Bpf.Networking
         public BpfObjectId id;
         public bool grab; // true=抓取 false=释放
 
+        // 协议 v5：统一请求序号/权威版本与动作键。
+        public uint requestSeq;
+        public int expectedStateVersion;
+        public FixedString64Bytes actionKey;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref clientId);
             serializer.SerializeValue(ref id);
             serializer.SerializeValue(ref grab);
+            serializer.SerializeValue(ref requestSeq);
+            serializer.SerializeValue(ref expectedStateVersion);
+            serializer.SerializeValue(ref actionKey);
         }
     }
 

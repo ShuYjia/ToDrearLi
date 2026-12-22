@@ -96,6 +96,111 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
     public RackAssemblyStepDefinition ActiveStep => IsValidStep(activeStepIndex) ? steps[activeStepIndex] : null;
     internal bool HasActiveStep => active && ActiveStep != null;
 
+    // ---- 协议 v5 全员协作状态 ----
+    public bool IsStepActive => active;
+    public string ActiveStepName => ActiveStep != null ? ActiveStep.name ?? string.Empty : string.Empty;
+    public IReadOnlyCollection<int> CompletedTargetIndices => completedTargets;
+    public int CollaborationStepCount => steps != null ? steps.Count : 0;
+    public int ActiveStepTargetCount => ActiveStep != null ? GetTargetCount(ActiveStep) : 0;
+    public string NetworkNodeNameForCollaboration => networkNodeName;
+    public string NetworkTopicNameForCollaboration => networkTopicName;
+    public string CollaborationPrefix => spawnedObjectPrefix;
+
+    /// <summary>
+    /// Client 应用 Host 权威步骤/已完成目标状态：只刷新视觉与目标完成位，
+    /// 不销毁已由货架广播创建的副本，也不触发本地完成/向 Host 发请求。
+    /// </summary>
+    public void ApplyCollaborationState(int stepIndex, bool stepActive,
+        IReadOnlyList<int> completedIndices, string activeStepName)
+    {
+        if (!IsValidStep(stepIndex)) return;
+
+        bool needActivate = activeStepIndex != stepIndex || active != stepActive;
+        if (stepActive && needActivate)
+        {
+            active = true;
+            activeStepIndex = stepIndex;
+            activeReporter = null;
+            networkNodeName = BpfStepAuthority.ActiveNodeName();
+            networkTopicName = BpfStepAuthority.ActiveTopicName();
+            completedTargets.Clear();
+            ApplyCompletedState(stepIndex);
+            ShowCurrentTargets();
+            RackAssemblyStepDefinition activated = steps[stepIndex];
+            SetBackpackVisible(activated.kind == RackAssemblyStepKind.PlacePart ||
+                               activated.kind == RackAssemblyStepKind.UseTool ||
+                               NeedsBackpackConfirmButton(activated));
+            if (activated.kind == RackAssemblyStepKind.MoveAssembly)
+            {
+                EnsureMoveInteractable();
+            }
+        }
+        else if (stepActive && !string.IsNullOrEmpty(activeStepName) && ActiveStep != null &&
+                 ActiveStep.name != activeStepName)
+        {
+            // 同名步骤序号不一致时以名字为准重新定位。
+            for (int i = 0; i < steps.Count; i++)
+            {
+                if (steps[i] != null && steps[i].name == activeStepName)
+                {
+                    if (i != activeStepIndex)
+                    {
+                        activeStepIndex = i;
+                        completedTargets.Clear();
+                        ApplyCompletedState(i);
+                        ShowCurrentTargets();
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        if (!stepActive)
+        {
+            active = false;
+            SetDisplayWallTargetGuidanceVisible(false);
+            SetBackpackVisible(false);
+            return;
+        }
+
+        RackAssemblyStepDefinition step = ActiveStep;
+        if (step == null) return;
+
+        if (completedIndices != null)
+        {
+            int targetCount = GetTargetCount(step);
+            for (int i = 0; i < completedIndices.Count; i++)
+            {
+                int targetIndex = completedIndices[i];
+                if (targetIndex < 0 || targetIndex >= targetCount) continue;
+                if (completedTargets.Add(targetIndex))
+                {
+                    previewTargets.Remove(null);
+                    ApplyTargetCompletion(step, targetIndex);
+                }
+            }
+        }
+
+        RefreshTargetPreviews();
+        UpdateProgress(step);
+    }
+
+    public List<int> CaptureCompletedTargetIndices()
+    {
+        List<int> list = new List<int>(completedTargets);
+        list.Sort();
+        return list;
+    }
+
+    private string GetCollaborationModuleKey()
+    {
+        string node = !string.IsNullOrEmpty(networkNodeName)
+            ? networkNodeName
+            : BpfStepAuthority.ActiveNodeName();
+        return node == BpfCollaborationScope.M07 ? "M07" : "M06";
+    }
+
     /// <summary>激活时记录的节点/题目名，用于联机请求的上下文校验（跨节点同名步骤消歧）。</summary>
     private string networkNodeName = string.Empty;
     private string networkTopicName = string.Empty;
@@ -342,6 +447,16 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
 
     public void ConfirmInstruction()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction(
+                    GetCollaborationModuleKey(), "ConfirmInstruction",
+                    ActiveStep != null ? ActiveStep.name : string.Empty) != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!active || ActiveStep == null ||
             ActiveStep.kind != RackAssemblyStepKind.Instruction ||
             !ActiveStep.waitForConfirmation)
@@ -1996,7 +2111,7 @@ public sealed class TexCore_RackAssemblyController : MonoBehaviour
 
     private void CompleteCurrentStep()
     {
-        if (!active)
+        if (!active || BpfStepAuthority.IsRemoteApplying)
         {
             return;
         }

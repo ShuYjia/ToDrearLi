@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 using MRAdaptiveTraining;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
@@ -24,8 +25,18 @@ public sealed class TexCore_M02IpConfigurationStep : TexCore_InteracterBase, ITe
     private bool stepActive;
     private bool completed;
     private bool userCompleted;
+    private bool applyingRemoteForm;
+    private bool formDirty;
+    private float formDirtySince;
 
     public bool WasCompletedByUser => userCompleted;
+
+    public bool IsStepActive => stepActive;
+
+    public bool IsCompleted => completed;
+
+    /// <summary>最近一次校验失败的中文原因（供 Host 广播与远端显示）。</summary>
+    public string ValidationMessage { get; private set; }
 
     /// <summary>每次校验拒绝只触发一次，供训练适配层记录一个逻辑错误。</summary>
     public event Action<string> ValidationRejected;
@@ -158,8 +169,121 @@ public sealed class TexCore_M02IpConfigurationStep : TexCore_InteracterBase, ITe
         HideGuidance();
     }
 
+    public string BuildFormValues()
+    {
+        return BpfCollabJson.FromPairs(
+            "address", address != null ? address.text ?? string.Empty : string.Empty,
+            "subnet", subnetMask != null ? subnetMask.text ?? string.Empty : string.Empty,
+            "gateway", gateway != null ? gateway.text ?? string.Empty : string.Empty);
+    }
+
+    public void ApplyFormValues(string formValues)
+    {
+        if (string.IsNullOrEmpty(formValues)) return;
+        Dictionary<string, string> map = BpfCollabJson.Parse(formValues);
+        applyingRemoteForm = true;
+        try
+        {
+            string value;
+            if (address != null && map.TryGetValue("address", out value))
+                address.SetTextWithoutNotify(value ?? string.Empty);
+            if (subnetMask != null && map.TryGetValue("subnet", out value))
+                subnetMask.SetTextWithoutNotify(value ?? string.Empty);
+            if (gateway != null && map.TryGetValue("gateway", out value))
+                gateway.SetTextWithoutNotify(value ?? string.Empty);
+        }
+        finally
+        {
+            applyingRemoteForm = false;
+        }
+
+        formDirty = false;
+        RefreshGuidance();
+    }
+
+    public void ApplyRemoteValidationMessage(string message)
+    {
+        ValidationMessage = string.IsNullOrEmpty(message) ? null : message;
+        if (!string.IsNullOrEmpty(message))
+        {
+            TexCore_EventCenter.Broadcast<string>(TexCore_EventType.显示标题, message);
+        }
+
+        RefreshGuidance();
+    }
+
+    public bool TryConsumePendingFormSync(out string formValues)
+    {
+        formValues = null;
+        if (!formDirty || applyingRemoteForm) return false;
+        if (Time.unscaledTime - formDirtySince < 0.25f) return false;
+        formDirty = false;
+        formValues = BuildFormValues();
+        return true;
+    }
+
+    public void ClearPendingFormSync()
+    {
+        formDirty = false;
+    }
+
+    public bool TryExecuteRemoteSubmit(string inputData, out string error)
+    {
+        if (completed)
+        {
+            error = "already_completed";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(inputData))
+        {
+            ApplyFormValues(inputData);
+        }
+
+        if (address == null || subnetMask == null || gateway == null)
+        {
+            error = "IP配置输入框未找到";
+            ShowValidationMessage(error);
+            RefreshGuidance();
+            return false;
+        }
+
+        if (!TexCore_ServerInstallIpValidation.TryValidate(
+                address.text, subnetMask.text, gateway.text, out error))
+        {
+            ShowValidationMessage(error);
+            RefreshGuidance();
+            return false;
+        }
+
+        if (!stepActive)
+        {
+            error = "step_not_active";
+            return false;
+        }
+
+        completed = true;
+        userCompleted = true;
+        stepActive = false;
+        ValidationMessage = null;
+        ApplyButtonState();
+        HideGuidance();
+        TexCore_BusinessManager.OnClick(gameObject);
+        error = null;
+        return true;
+    }
+
     private void Submit()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction(
+                    "M02", "IpSubmit", BuildFormValues()) != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (!stepActive || completed) return;
         if (address == null || subnetMask == null || gateway == null)
         {
@@ -282,7 +406,10 @@ public sealed class TexCore_M02IpConfigurationStep : TexCore_InteracterBase, ITe
     /// <summary>The highlight follows the live values while the player types.</summary>
     private void OnInputChanged(string value)
     {
+        if (applyingRemoteForm) return;
         RefreshGuidance();
+        formDirty = true;
+        formDirtySince = Time.unscaledTime;
     }
 
     private void ApplyButtonState()
@@ -297,6 +424,7 @@ public sealed class TexCore_M02IpConfigurationStep : TexCore_InteracterBase, ITe
     /// </summary>
     private void ShowValidationMessage(string message)
     {
+        ValidationMessage = message;
         BpfLog.Warning(BpfLogCategory.UI, "tex_core_m02_ip_configuration_step.rejected", message, this);
         TexCore_EventCenter.Broadcast<string>(TexCore_EventType.显示标题, message);
     }

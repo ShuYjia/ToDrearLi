@@ -37,6 +37,119 @@ public sealed class TexCore_PassiveUIEventStep : TexCore_InteracterBase,
 
     public int CompletedCheckpointCount => completedCheckpointCount;
 
+    public bool IsStepActive => stepActive;
+
+    public bool IsCompleted => completed;
+
+    private string ReadCheckpointInputValue(int index)
+    {
+        GameObject source = GetCheckpointSource(index);
+        if (source == null) return string.Empty;
+        InputField field = source.GetComponent<InputField>();
+        return field != null ? field.text ?? string.Empty : string.Empty;
+    }
+
+    /// <summary>Host 捕获 32 个检查点完成计数与 3 个输入框实际值。</summary>
+    public string BuildCollaborationState()
+    {
+        Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["count"] = completedCheckpointCount.ToString(),
+            ["total"] = orderedSources.Count.ToString(),
+            ["active"] = stepActive ? "True" : "False",
+            ["done"] = completed ? "True" : "False",
+        };
+        for (int i = 0; i < orderedSources.Count; i++)
+        {
+            if (IsTextInputCheckpoint(i))
+            {
+                map["v" + i] = ReadCheckpointInputValue(i);
+            }
+        }
+
+        return BpfCollabJson.Serialize(map);
+    }
+
+    /// <summary>Client 应用 Host 权威检查点进度与输入值，不触发本地完成/请求。</summary>
+    public void ApplyCollaborationState(string stateJson, int stateVersion)
+    {
+        if (string.IsNullOrEmpty(stateJson)) return;
+        Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
+        if (!map.ContainsKey("count")) return;
+
+        for (int i = 0; i < orderedSources.Count; i++)
+        {
+            if (!IsTextInputCheckpoint(i)) continue;
+            string value = BpfCollabJson.Get(stateJson, "v" + i, string.Empty);
+            GameObject source = GetCheckpointSource(i);
+            InputField field = source != null ? source.GetComponent<InputField>() : null;
+            if (field != null && field.text != value)
+            {
+                field.SetTextWithoutNotify(value ?? string.Empty);
+            }
+        }
+
+        int total = orderedSources.Count;
+        completedCheckpointCount = Mathf.Clamp(
+            BpfCollabJson.GetInt(stateJson, "count", completedCheckpointCount), 0, total);
+        stepActive = BpfCollabJson.GetBool(stateJson, "active", stepActive);
+        completed = BpfCollabJson.GetBool(stateJson, "done", completed);
+    }
+
+    /// <summary>Host 权威执行一个检查点：顺序、输入非空、输入值落回 Host UI。</summary>
+    public bool TryHandleCollaborationCheckpoint(int checkpointIndex, string inputValue, out string error)
+    {
+        error = string.Empty;
+        if (!stepActive || completed)
+        {
+            error = "checkpoint_step_inactive";
+            return false;
+        }
+
+        if (checkpointIndex != completedCheckpointCount)
+        {
+            error = "checkpoint_out_of_order";
+            return false;
+        }
+
+        if (checkpointIndex < 0 || checkpointIndex >= orderedSources.Count)
+        {
+            error = "checkpoint_index_invalid";
+            return false;
+        }
+
+        if (IsTextInputCheckpoint(checkpointIndex))
+        {
+            if (string.IsNullOrWhiteSpace(inputValue))
+            {
+                error = "checkpoint_input_empty";
+                return false;
+            }
+
+            InputField field = orderedSources[checkpointIndex] != null
+                ? orderedSources[checkpointIndex].GetComponent<InputField>()
+                : null;
+            if (field == null)
+            {
+                error = "checkpoint_input_missing";
+                return false;
+            }
+
+            field.SetTextWithoutNotify(inputValue);
+        }
+
+        completedCheckpointCount++;
+        if (completedCheckpointCount >= orderedSources.Count)
+        {
+            completed = true;
+            userCompleted = true;
+            stepActive = false;
+            TexCore_BusinessManager.OnClick(gameObject);
+        }
+
+        return true;
+    }
+
     public GameObject GetCheckpointSource(int index)
     {
         return index >= 0 && index < orderedSources.Count
@@ -249,6 +362,23 @@ public sealed class TexCore_PassiveUIEventStep : TexCore_InteracterBase,
         if (!stepActive || completed || checkpointIndex != completedCheckpointCount)
         {
             return;
+        }
+
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            string value = IsTextInputCheckpoint(checkpointIndex)
+                ? ReadCheckpointInputValue(checkpointIndex)
+                : string.Empty;
+            string data = BpfCollabJson.FromPairs(
+                "index", checkpointIndex.ToString(),
+                "value", value);
+            // 每一步检查点都由 Host 排序/校验，任一成员操作后广播进度。
+            if (BpfCollaborationRequestApi.RequestOperation(
+                    BpfOperationKind.ModuleAction, "M09|Checkpoint", gameObject, data, data)
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
         }
 
         bool isLastCheckpoint = checkpointIndex == orderedSources.Count - 1;

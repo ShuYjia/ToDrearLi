@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Bpf.Networking;
 using MixedReality.Toolkit.SpatialManipulation;
 using UnityEngine;
 
@@ -23,6 +24,16 @@ public sealed class TexCore_M08BoxLidGate : MonoBehaviour
     private bool[] originalKinematic;
     private bool initialized;
     private bool lidReleased;
+    private bool collaborationLidDone;
+    private bool collaborationScrewsDone;
+
+    /// <summary>Client 应用 Host 权威门禁状态：螺丝全完成或箱盖已移开后放行。</summary>
+    public void ApplyCollaborationState(bool lidDone, bool allScrewsDone)
+    {
+        collaborationLidDone = lidDone;
+        collaborationScrewsDone = allScrewsDone;
+        ApplyLockState();
+    }
 
     public void Configure(
         TexCore_ClickObjectStep step,
@@ -103,7 +114,7 @@ public sealed class TexCore_M08BoxLidGate : MonoBehaviour
 
         // 用户已移开包装箱盖后永久解除锁定：不再复位 transform，
         // 也不再关闭 Collider / ObjectManipulator。
-        if (!lidReleased && boxLidStep != null && boxLidStep.WasCompletedByUser)
+        if (!lidReleased && ((boxLidStep != null && boxLidStep.WasCompletedByUser) || collaborationLidDone))
         {
             lidReleased = true;
         }
@@ -173,6 +184,12 @@ public sealed class TexCore_M08BoxLidGate : MonoBehaviour
 
     private bool CanRemoveBoxLid()
     {
+        if (BpfCollaborationRequestApi.IsPlayingClient() &&
+            (collaborationLidDone || collaborationScrewsDone))
+        {
+            return true;
+        }
+
         if (boxLidStep == null ||
             boxLidStep.WasCompletedByUser ||
             boxLidStep.state != FinishState.等待触发)

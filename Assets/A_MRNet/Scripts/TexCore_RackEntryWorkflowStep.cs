@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using Bpf.Networking;
 using MixedReality.Toolkit;
 using MixedReality.Toolkit.SpatialManipulation;
 using UnityEngine;
@@ -78,8 +79,172 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
     private bool completed;
     private bool userCompleted;
     private bool attachedToRobot;
+    private int collaborationAppliedTargetCount;
 
     public bool WasCompletedByUser => userCompleted;
+    public bool IsStepActive => stepActive;
+    public bool IsCompleted => completed;
+    public Transform RackTransform => transform;
+
+    /// <summary>Host 捕获工作流阶段、目标进度、接驳/入位门禁与货架/机器人位姿。</summary>
+    public string CaptureCollaborationState()
+    {
+        System.Text.StringBuilder targets = new System.Text.StringBuilder();
+        for (int i = 0; i < targetPoints.Count; i++)
+        {
+            if (i > 0) targets.Append(',');
+            targets.Append(targetPoints[i] != null && targetPoints[i].activeSelf ? '1' : '0');
+        }
+
+        Vector3 rackPosition = transform.position;
+        Quaternion rackRotation = transform.rotation;
+        Vector3 robotPosition = robot != null ? robot.transform.position : Vector3.zero;
+        Quaternion robotRotation = robot != null ? robot.transform.rotation : Quaternion.identity;
+        return BpfCollabJson.FromPairs(
+            "guidance", ((int)guidance).ToString(),
+            "guidanceName", guidance.ToString(),
+            "targetIndex", targetIndex.ToString(),
+            "requiredCount", targetPoints.Count.ToString(),
+            "rackOnEntryQr", rackOnEntryQr ? "True" : "False",
+            "attached", attachedToRobot ? "True" : "False",
+            "active", stepActive ? "True" : "False",
+            "completed", completed ? "True" : "False",
+            "targets", targets.ToString(),
+            "rx", Format(rackPosition.x), "ry", Format(rackPosition.y), "rz", Format(rackPosition.z),
+            "rqx", Format(rackRotation.x), "rqy", Format(rackRotation.y),
+            "rqz", Format(rackRotation.z), "rqw", Format(rackRotation.w),
+            "gx", Format(robotPosition.x), "gy", Format(robotPosition.y), "gz", Format(robotPosition.z));
+    }
+
+    /// <summary>Client 应用 Host 权威入场工作流状态：重建已入场副本、当前目标与位姿。</summary>
+    public void ApplyCollaborationState(string stateJson, int stateVersion)
+    {
+        if (string.IsNullOrEmpty(stateJson)) return;
+        Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
+        if (!map.ContainsKey("guidance")) return;
+
+        int parsedTarget = Mathf.Clamp(
+            BpfCollabJson.GetInt(stateJson, "targetIndex", targetIndex), 0, targetPoints.Count);
+        if (parsedTarget < collaborationAppliedTargetCount)
+        {
+            ClearPlacedRacks();
+            ResetTargetPoints();
+            collaborationAppliedTargetCount = 0;
+        }
+
+        for (int i = collaborationAppliedTargetCount; i < parsedTarget; i++)
+        {
+            GameObject target = targetPoints[i];
+            if (target == null) continue;
+            PlaceRackCopyAt(target.transform.position, target.transform.rotation, target.name);
+            target.SetActive(false);
+        }
+
+        collaborationAppliedTargetCount = parsedTarget;
+        targetIndex = parsedTarget;
+
+        RackEntryGuidanceState remoteGuidance = (RackEntryGuidanceState)Mathf.Clamp(
+            BpfCollabJson.GetInt(stateJson, "guidance", (int)guidance),
+            0, (int)RackEntryGuidanceState.Complete);
+        rackOnEntryQr = BpfCollabJson.GetBool(stateJson, "rackOnEntryQr", rackOnEntryQr);
+        attachedToRobot = BpfCollabJson.GetBool(stateJson, "attached", attachedToRobot);
+        stepActive = BpfCollabJson.GetBool(stateJson, "active", stepActive);
+        completed = BpfCollabJson.GetBool(stateJson, "completed", completed);
+
+        for (int i = 0; i < targetPoints.Count; i++)
+        {
+            if (targetPoints[i] != null)
+            {
+                targetPoints[i].SetActive(i >= parsedTarget && !completed);
+            }
+        }
+
+        ApplyPose(ReadVector(stateJson, "r", transform.position),
+            ReadRotation(stateJson, "rq", transform.rotation), true);
+        if (robot != null)
+        {
+            robot.transform.position = ReadVector(stateJson, "g", robot.transform.position);
+        }
+
+        SetGuidanceState(remoteGuidance);
+        SetManipulationEnabled(stepActive && !completed && remoteGuidance == RackEntryGuidanceState.MoveRackToEntryQr);
+        if (completed)
+        {
+            TexCore_10BackpackController.HideFor(this);
+        }
+    }
+
+    /// <summary>Client 应用 Host 召回的货架状态（从背包释放到入口二维码前）。</summary>
+    public void ApplyCollaborationSummoned(bool summoned)
+    {
+        if (!summoned || completed) return;
+        if (!gameObject.activeSelf) gameObject.SetActive(true);
+        if (!stepActive) stepActive = true;
+        if (guidance == RackEntryGuidanceState.SelectRack)
+        {
+            ResetRackToSpawn();
+            TexCore_BackpackPhysics.Stabilize(gameObject);
+            SetManipulationEnabled(true);
+            rackOnEntryQr = false;
+            SetGuidanceState(RackEntryGuidanceState.MoveRackToEntryQr);
+        }
+    }
+
+    /// <summary>Host 应用 Client 上报的货架候选位姿（仅入口搬运阶段）。</summary>
+    public bool ApplyCollaborationRackPose(Vector3 position, Quaternion rotation)
+    {
+        if (!stepActive || completed || guidance != RackEntryGuidanceState.MoveRackToEntryQr ||
+            rackOnEntryQr)
+        {
+            return false;
+        }
+
+        bool changed = Vector3.Distance(transform.position, position) >= 0.005f ||
+                       Quaternion.Angle(transform.rotation, rotation) >= 0.5f;
+        if (!changed) return false;
+        ApplyPose(position, rotation, false);
+        return true;
+    }
+
+    private void ApplyPose(Vector3 position, Quaternion rotation, bool remoteVisualOnly)
+    {
+        if (body != null && !remoteVisualOnly)
+        {
+            body.position = position;
+            body.rotation = rotation;
+            body.velocity = Vector3.zero;
+            body.angularVelocity = Vector3.zero;
+        }
+
+        transform.SetPositionAndRotation(position, rotation);
+    }
+
+    private static string Format(float value)
+    {
+        return value.ToString("F4", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static Vector3 ReadVector(string json, string prefix, Vector3 fallback)
+    {
+        if (!BpfCollabJson.Parse(json).ContainsKey(prefix + "x")) return fallback;
+        return new Vector3(ReadFloat(json, prefix + "x"), ReadFloat(json, prefix + "y"),
+            ReadFloat(json, prefix + "z"));
+    }
+
+    private static Quaternion ReadRotation(string json, string prefix, Quaternion fallback)
+    {
+        if (!BpfCollabJson.Parse(json).ContainsKey(prefix + "x")) return fallback;
+        return new Quaternion(ReadFloat(json, prefix + "x"), ReadFloat(json, prefix + "y"),
+            ReadFloat(json, prefix + "z"), ReadFloat(json, prefix + "w", 1f));
+    }
+
+    private static float ReadFloat(string json, string key, float fallback = 0f)
+    {
+        float value;
+        return float.TryParse(BpfCollabJson.Get(json, key, fallback.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
+            out value) ? value : fallback;
+    }
 
     public GameObject Robot => robot;
 
@@ -204,7 +369,8 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
 
     private void OnTriggerEnter(Collider other)
     {
-        if (!stepActive || completed || other == null)
+        if (!stepActive || completed || other == null || BpfStepAuthority.IsRemoteApplying ||
+            BpfCollaborationRequestApi.IsPlayingClient())
         {
             return;
         }
@@ -229,7 +395,8 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
     /// </summary>
     private void OnTriggerStay(Collider other)
     {
-        if (!stepActive || completed || attachedToRobot || other == null)
+        if (!stepActive || completed || attachedToRobot || other == null ||
+            BpfStepAuthority.IsRemoteApplying || BpfCollaborationRequestApi.IsPlayingClient())
         {
             return;
         }
@@ -274,6 +441,12 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
     private void Update()
     {
         if (!stepActive || completed)
+        {
+            return;
+        }
+
+        // 联机 Client：不本地吸附/接驳/驱动机器人，只等 Host 权威状态。
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
         {
             return;
         }

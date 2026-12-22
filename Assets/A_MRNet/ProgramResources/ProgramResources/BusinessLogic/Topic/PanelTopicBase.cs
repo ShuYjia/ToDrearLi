@@ -298,13 +298,44 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
         return string.Join("|", steps);
     }
 
+    /// <summary>表单类题目（Panel_Input 等）覆盖：把当前输入值编码为扁平 JSON。</summary>
+    public virtual string BuildFormValues()
+    {
+        return string.Empty;
+    }
+
+    /// <summary>Client 应用 Host 下发的表单值。实现必须跳过业务回调与本地提交。</summary>
+    public virtual void ApplyFormValues(string formValues)
+    {
+    }
+
+    /// <summary>当前题目的专用步骤状态（供模块扩展）；默认空串。</summary>
+    public virtual string BuildSpecialState()
+    {
+        return string.Empty;
+    }
+
+    /// <summary>Client 应用 Host 下发的题目专用状态。</summary>
+    public virtual void ApplySpecialState(string specialState)
+    {
+    }
+
     /// <summary>
-    /// Client 侧网络状态应用入口。Host 的权威状态落到本地面板时，必须同时刷新
-    /// 标题、下一步按钮、步骤物体状态与选项视觉，否则只改数字字段会让 UI 与实际
-    /// 判定不一致（改造前的桥接只赋 stepIndex/haveScore/isSubmit）。
+    /// Client 侧网络状态应用入口（兼容旧 5 参数调用）。
     /// </summary>
     public virtual void ApplyNetworkState(
         int step, int score, int errors, bool submitted, string selection)
+    {
+        ApplyNetworkState(step, score, errors, submitted, selection, string.Empty, string.Empty);
+    }
+
+    /// <summary>
+    /// Client 侧网络状态应用入口（协议 v5）：Host 的权威状态落到本地面板时，
+    /// 同时刷新标题、下一步按钮、步骤物体状态、选项视觉、表单值与专用状态。
+    /// </summary>
+    public virtual void ApplyNetworkState(
+        int step, int score, int errors, bool submitted, string selection,
+        string formValues, string specialState)
     {
         // Start 还没跑：题目数据尚未解析、节点/题目序号也还没算出来，
         // 此时写 stepIndex 会在 hintTexts 与物体状态广播处出错。下一帧镜像还会再来。
@@ -315,14 +346,19 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
 
         int clampedStep = Mathf.Max(0, step);
         bool submitChanged = isSubmit != submitted;
+        bool progressChanged = stepIndex != clampedStep || haveScore != score || errorNum != errors
+            || submitChanged;
         bool selectionChanged = !string.Equals(
             BuildSelectionState(), selection ?? string.Empty);
-        bool changed = stepIndex != clampedStep || haveScore != score || errorNum != errors
-            || submitChanged || selectionChanged;
+        bool formChanged = !string.Equals(
+            BuildFormValues() ?? string.Empty, formValues ?? string.Empty, StringComparison.Ordinal);
+        bool specialChanged = !string.Equals(
+            BuildSpecialState() ?? string.Empty, specialState ?? string.Empty, StringComparison.Ordinal);
+        bool changed = progressChanged || selectionChanged || formChanged || specialChanged;
         if (!changed)
         {
-            // 镜像每 0.5s 一次，没有变化时不能重复广播“设置物体状态”，
-            // 否则步骤报告器会反复走 UnFinished，把已经摆好的物体重置回原位。
+            // 无变化时不能重复广播“设置物体状态”，否则步骤报告器会反复走
+            // UnFinished，把已经摆好的物体重置回原位。
             return;
         }
 
@@ -331,16 +367,32 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
         errorNum = errors;
         isSubmit = submitted;
 
-        ApplySelectionState(selection);
-        RefreshSelectionVisuals();
+        if (selectionChanged || progressChanged)
+        {
+            ApplySelectionState(selection);
+            RefreshSelectionVisuals();
+        }
+
+        if (formChanged)
+        {
+            ApplyFormValues(formValues);
+        }
+
+        if (specialChanged)
+        {
+            ApplySpecialState(specialState);
+        }
 
         if (btn_Next != null)
         {
             btn_Next.SetActive(isSubmit);
         }
 
-        RefreshHeaderForStep();
-        NotifyStepVoiceChanged();
+        if (progressChanged)
+        {
+            RefreshHeaderForStep();
+            NotifyStepVoiceChanged();
+        }
 
         if (submitChanged && isSubmit)
         {
@@ -349,15 +401,21 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
             TexCore_EventCenter.Broadcast(TexCore_EventType.触发物体, nodeIndex, topicIndex, 0);
         }
 
-        // 让步骤物体按 Host 的步骤序号重新判定：之前的已完成、当前的等待触发、
-        // 之后的未完成。这条广播与面板 Start 使用的是同一个事件。
-        TexCore_EventCenter.Broadcast(
-            TexCore_EventType.设置物体状态, nodeIndex, topicIndex, stepIndex);
-
-        TexCore_StepObj stepObj = TexCore_StepObj.self;
-        if (stepObj != null)
+        if (progressChanged || selectionChanged)
         {
-            stepObj.ApplyNetworkStepProgress(nodeIndex, topicIndex, stepIndex);
+            // 让步骤物体按 Host 的步骤序号重新判定：之前的已完成、当前的等待触发、
+            // 之后的未完成。这条广播与面板 Start 使用的是同一个事件。
+            TexCore_EventCenter.Broadcast(
+                TexCore_EventType.设置物体状态, nodeIndex, topicIndex, stepIndex);
+        }
+
+        if (progressChanged)
+        {
+            TexCore_StepObj stepObj = TexCore_StepObj.self;
+            if (stepObj != null)
+            {
+                stepObj.ApplyNetworkStepProgress(nodeIndex, topicIndex, stepIndex);
+            }
         }
     }
 

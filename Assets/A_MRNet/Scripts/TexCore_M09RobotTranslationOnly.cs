@@ -1,5 +1,6 @@
 using UnityEngine;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// 09 机器人“只允许平移”策略：任何时刻都锁死刚体的三轴旋转，
@@ -21,6 +22,41 @@ public sealed class TexCore_M09RobotTranslationOnly : MonoBehaviour
     [SerializeField] private Rigidbody body;
 
     private bool reportedCorrection;
+
+    public Transform BodyTransform
+    {
+        get
+        {
+            if (body == null) body = GetComponent<Rigidbody>();
+            return body != null ? body.transform : transform;
+        }
+    }
+
+    public Rigidbody Body
+    {
+        get
+        {
+            if (body == null) body = GetComponent<Rigidbody>();
+            return body;
+        }
+    }
+
+    /// <summary>Host/Client 应用权威机器人位姿（只平移约束保持不变）。</summary>
+    public void ApplyCollaborationPose(Vector3 position, Quaternion rotation)
+    {
+        Rigidbody target = Body;
+        if (target != null)
+        {
+            target.position = position;
+            target.rotation = rotation;
+            target.velocity = Vector3.zero;
+            target.angularVelocity = Vector3.zero;
+        }
+        else
+        {
+            transform.SetPositionAndRotation(position, rotation);
+        }
+    }
 
     private void Awake()
     {

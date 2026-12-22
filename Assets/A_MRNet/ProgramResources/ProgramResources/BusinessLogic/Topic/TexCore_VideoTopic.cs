@@ -3,6 +3,7 @@ using UnityEngine;
 using UnityEngine.UI;
 using UnityEngine.Video;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// A non-scored BPF topic that plays one video and then advances to the next topic.
@@ -15,6 +16,7 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
 
     private bool isCompleted;
     private RenderTexture runtimeVideoTexture;
+    private TexCore_LocalViewVideoFollower localViewFollower;
 
     private void Awake()
     {
@@ -81,6 +83,7 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
         }
 
         ReleaseVideoOutput();
+        StopLocalViewFollow();
     }
 
     public override void OnClick(GameObject obj)
@@ -220,7 +223,6 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
         }
 
         canvas.renderMode = RenderMode.WorldSpace;
-        canvas.worldCamera = Camera.main;
 
         CanvasScaler scaler = GetComponent<CanvasScaler>();
         if (scaler != null)
@@ -228,16 +230,64 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ConstantPixelSize;
         }
 
-        MatchWorldRect(panel, anchor);
+        if (ShouldFollowLocalView())
+        {
+            Vector2 targetSize = MeasureWorldSize(anchor);
+            StopLegacyVideoAnchor(anchor);
 
+            StopLocalViewFollow();
+            localViewFollower = GetComponent<TexCore_LocalViewVideoFollower>();
+            if (localViewFollower == null)
+            {
+                localViewFollower = gameObject.AddComponent<TexCore_LocalViewVideoFollower>();
+            }
+
+            canvas.worldCamera = null;
+            canvas.enabled = false;
+            localViewFollower.Begin(canvas, panel, targetSize.x, targetSize.y);
+            return true;
+        }
+
+        StopLocalViewFollow();
+        canvas.enabled = true;
+        canvas.worldCamera = Camera.main;
+
+        MatchWorldRect(panel, anchor);
+        StopLegacyVideoAnchor(anchor);
+
+        return true;
+    }
+
+    private static bool ShouldFollowLocalView()
+    {
+        return BpfCollaborationRequestApi.IsInSharedSession();
+    }
+
+    private static Vector2 MeasureWorldSize(RectTransform rect)
+    {
+        Vector3[] corners = new Vector3[4];
+        rect.GetWorldCorners(corners);
+        return new Vector2(
+            Vector3.Distance(corners[0], corners[3]),
+            Vector3.Distance(corners[0], corners[1]));
+    }
+
+    private static void StopLegacyVideoAnchor(RectTransform anchor)
+    {
         VideoPlayer legacyPlayer = anchor.GetComponentInChildren<VideoPlayer>(true);
         if (legacyPlayer != null)
         {
             legacyPlayer.Stop();
         }
         anchor.gameObject.SetActive(false);
+    }
 
-        return true;
+    private void StopLocalViewFollow()
+    {
+        if (localViewFollower != null)
+        {
+            localViewFollower.StopAndHide();
+        }
     }
 
     private RectTransform FindLegacyVideoAnchor()
@@ -328,6 +378,8 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
         {
             videoPlayer.Stop();
         }
+
+        StopLocalViewFollow();
 
         if (datas != null)
         {

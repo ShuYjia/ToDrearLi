@@ -9,6 +9,7 @@ using UnityEngine.Events;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// Runtime bridge for M02. It reuses the authored WHY_FuWuQi-6 USB, socket and
@@ -149,6 +150,98 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
     public TexCore_M02TrainingCompletionStep CompletionStep => completionStep;
     public int RequiredStepCount => 1 + InstallPages.Length + 1 + 1;
 
+    /// <summary>协作状态捕获：当前 IP 分页索引（0..7）。</summary>
+    public int IpPageIndex => ipPageIndex;
+
+    public bool IsUsbSummoned => usbSummoned;
+
+    /// <summary>Host 权威执行：Client 请求翻到下一页 IP 配置截图。</summary>
+    public bool TryAdvanceIpPageForCollaboration(out string error)
+    {
+        error = string.Empty;
+        PanelTopicBase topic = FindActiveM02Topic();
+        if (topic == null || topic.datas == null || topic.datas.name != IpTopic)
+        {
+            error = "ip_topic_inactive";
+            return false;
+        }
+
+        if (ipPageIndex >= IpPages.Length - 1)
+        {
+            error = "ip_last_page";
+            return false;
+        }
+
+        AdvanceIpPage();
+        error = null;
+        return true;
+    }
+
+    /// <summary>Client 应用 Host 权威 IP 分页索引。</summary>
+    public void ApplyIpPageIndexFromCollaboration(int pageIndex)
+    {
+        ipPageIndex = Mathf.Clamp(pageIndex, 0, IpPages.Length - 1);
+        visiblePageName = null;
+        presentationDirty = true;
+        PanelTopicBase topic = FindActiveM02Topic();
+        if (topic != null && topic.datas != null && topic.datas.name == IpTopic)
+        {
+            ShowOnlyOriginalPage(IpPages[ipPageIndex]);
+            ShowIpPageGuidance();
+        }
+    }
+
+    /// <summary>Host 权威执行：Client 请求从背包取出 U 盘。</summary>
+    public bool TrySummonUsbForCollaboration(out string error)
+    {
+        error = string.Empty;
+        if (trainingGateLocked)
+        {
+            // 共享会话必须绕过自适应训练门禁。
+            SetTrainingGateLocked(false);
+            if (completionStep != null) completionStep.SetHoldForTraining(false);
+        }
+
+        PanelTopicBase topic = FindActiveM02Topic();
+        if (topic == null || topic.datas == null || topic.datas.name != UsbTopic ||
+            topic.stepIndex != 0 || usbSummoned)
+        {
+            error = "usb_summon_unavailable";
+            return false;
+        }
+
+        SummonUsbFromBackpack();
+        error = null;
+        return true;
+    }
+
+    /// <summary>某安装步骤是否已完成（协作状态快照）。</summary>
+    public bool IsInstallReporterCompleted(int index)
+    {
+        if (index < 0 || installReporters == null || index >= installReporters.Count ||
+            installReporters[index] == null)
+        {
+            return false;
+        }
+
+        TexCore_InteracterBase reporter = installReporters[index];
+        ITexCoreUserCompletionStatus status = reporter as ITexCoreUserCompletionStatus;
+        if (status != null) return status.WasCompletedByUser;
+        return reporter.state == FinishState.已完成;
+    }
+
+    /// <summary>Client 应用 Host USB 已取出状态（只切视觉/步骤，不发起本地请求）。</summary>
+    public void ApplyUsbSummonedFromCollaboration(bool summoned)
+    {
+        if (!summoned || usb == null) return;
+        if (nodeRoot != null) nodeRoot.gameObject.SetActive(true);
+        usb.gameObject.SetActive(true);
+        TexCore_BackpackPhysics.Stabilize(usb.gameObject);
+        usbSummoned = true;
+        if (usbBackpackPanel != null) usbBackpackPanel.SetActive(false);
+        if (usbStep != null) usbStep.SetState(FinishState.等待触发);
+    }
+
     /// <summary>All M02 runtime bindings resolved: U盘、27 个安装步骤、IP 配置、完成步骤。</summary>
     public bool HasCompleteBindings =>
         configured && usbStep != null && installReporters != null &&
@@ -231,6 +324,16 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
 
     private void Update()
     {
+        // 共享会话始终绕过自适应训练门禁（不显示编号面板、不截留 END）。
+        if (BpfCollaborationRequestApi.IsInSharedSession())
+        {
+            if (trainingGateLocked) SetTrainingGateLocked(false);
+            if (completionStep != null && completionStep.IsHoldingForTraining)
+            {
+                completionStep.SetHoldForTraining(false);
+            }
+        }
+
         if (!configured && !usbConfigured) return;
         if (!presentationDirty) return;
 
@@ -995,6 +1098,14 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
 
     private void SummonUsbFromBackpack()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction("M02", "SummonUsb") != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (trainingGateLocked) return;
         PanelTopicBase topic = FindActiveM02Topic();
         if (topic == null || topic.datas == null || topic.datas.name != UsbTopic || topic.stepIndex != 0)
@@ -1016,6 +1127,14 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
 
     private void AdvanceIpPage()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            if (BpfCollaborationRequestApi.RequestModuleAction("M02", "IpNextPage") != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (trainingGateLocked) return;
         PanelTopicBase topic = FindActiveM02Topic();
         if (topic == null || topic.datas == null || topic.datas.name != IpTopic) return;

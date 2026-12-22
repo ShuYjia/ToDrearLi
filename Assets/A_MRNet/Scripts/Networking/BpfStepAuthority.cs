@@ -48,10 +48,32 @@ namespace Bpf.Networking
         private static float lastPendingHintTime;
 
         /// <summary>
+        /// 正在应用 Host 权威状态（切题/套用面板/模块状态）。所有模块脚本借此抑制
+        /// 本地请求、自动推进与二次完成，防止远端镜像回声。
+        /// </summary>
+        public static bool IsRemoteApplying { get; private set; }
+
+        public static void SetRemoteApplying(bool value)
+        {
+            IsRemoteApplying = value;
+        }
+
+        /// <summary>当前活动节点是否属于全员协作范围（M02、M05–M11）。</summary>
+        public static bool IsCollaborationNode()
+        {
+            return BpfCollaborationScope.IsSupportedNode(ActiveNodeName());
+        }
+
+        /// <summary>
         /// 本地用户完成一步前的裁决。Deferred 表示已发出请求，调用方必须原样返回。
         /// </summary>
         public static BpfStepVerdict BeginUserCompletion(GameObject reporter, string reason)
         {
+            if (IsRemoteApplying)
+            {
+                return BpfStepVerdict.Blocked;
+            }
+
             BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
             if (boot == null || boot.RoomService == null || !boot.RoomService.IsInRoom)
             {
@@ -76,9 +98,7 @@ namespace Bpf.Networking
                 return BpfStepVerdict.Local;
             }
 
-            BpfTexCoreNetworkBridge.SendStepCompletionRequest(reporter, reason);
-            NotifyPendingToUser();
-            return BpfStepVerdict.Deferred;
+            return BpfCollaborationRequestApi.RequestCompletion(reporter, reason);
         }
 
         /// <summary>Client 已把操作交给 Host 时的轻提示（1.5 秒内只提示一次）。</summary>

@@ -350,8 +350,8 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
             return;
         }
 
-        // 联机时步骤序号只能由 Host 写；Client 跟随镜像。
-        if (!BpfStepAuthority.IsAuthorityForFlow())
+        // 联机时步骤序号只能由 Host 写；Client 跟随镜像。远端应用期间禁止自动改写。
+        if (!BpfStepAuthority.IsAuthorityForFlow() || BpfStepAuthority.IsRemoteApplying)
         {
             return;
         }
@@ -609,6 +609,16 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
         flowDirty = true;
     }
 
+    /// <summary>
+    /// Client 按 Host 权威快照切换节点/题目（在 IsRemoteApplying 下执行，
+    /// 不触发本地自动推进、评分或 M02 训练面板）。
+    /// </summary>
+    public bool ApplyRemoteFlowState(string nodeName, string topicName)
+    {
+        BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+        return runtime != null && runtime.TrySwitchRemoteFlow(nodeName, topicName);
+    }
+
     public bool IsTargetScene(string sceneName)
     {
         if (string.IsNullOrEmpty(sceneName))
@@ -849,8 +859,8 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
     private bool TryAdvanceCompletedTopic(string completedTopicName)
     {
         // 联机时题目推进只能由 Host 产生；Client 等题目状态镜像切题，
-        // 否则两端各自 NextTopic，活动题目会分叉。
-        if (!BpfStepAuthority.IsAuthorityForFlow())
+        // 否则两端各自 NextTopic，活动题目会分叉。远端应用期间也不触发本地推进。
+        if (!BpfStepAuthority.IsAuthorityForFlow() || BpfStepAuthority.IsRemoteApplying)
         {
             return false;
         }
@@ -935,7 +945,7 @@ public sealed class TexCore_03SceneFlowPolicy : MonoBehaviour
         }
 
         // 联机时自动跳步骤与切题由 Host 独占，Client 会因此与 Host 分叉。
-        if (!BpfStepAuthority.IsAuthorityForFlow())
+        if (!BpfStepAuthority.IsAuthorityForFlow() || BpfStepAuthority.IsRemoteApplying)
         {
             return;
         }

@@ -8,6 +8,7 @@ using UnityEngine.Events;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// Runtime-only M10 backpack chapter. It reuses the existing shared backpack
@@ -335,8 +336,119 @@ public sealed class TexCore_10BackpackController : MonoBehaviour
         }
     }
 
+    public bool IsRackSummoned => rackSummoned;
+
+    /// <summary>Client 应用模块状态前先把背包绑定到对应工作流实例（M10/M11 各自复用）。</summary>
+    public static void ApplyRemoteBindingForCollaboration(TexCore_RackEntryWorkflowStep workflowValue,
+        bool summoned)
+    {
+        TexCore_10BackpackController controller = instance != null ? instance : FindController();
+        if (controller == null || workflowValue == null)
+        {
+            return;
+        }
+
+        if (controller.workflow != workflowValue)
+        {
+            controller.workflow = workflowValue;
+            controller.rackSummoned = false;
+        }
+
+        controller.ApplyCollaborationSummonedState(summoned);
+    }
+
+    public bool TryHandleCollaborationSummonRack(TexCore_RackEntryWorkflowStep targetWorkflow, out string error)
+    {
+        if (targetWorkflow != null && workflow != targetWorkflow)
+        {
+            workflow = targetWorkflow;
+            rackSummoned = false;
+            Refresh();
+        }
+
+        return TryHandleCollaborationSummonRack(out error);
+    }
+
+    public bool TryHandleCollaborationSummonRack(out string error)
+    {
+        error = string.Empty;
+        if (workflow == null)
+        {
+            error = "m10_workflow_missing";
+            return false;
+        }
+
+        if (rackSummoned)
+        {
+            error = "rack_already_summoned";
+            return false;
+        }
+
+        if (!workflow.IsStepActive || workflow.IsCompleted ||
+            workflow.GuidanceState != RackEntryGuidanceState.SelectRack)
+        {
+            error = "not_select_rack_phase";
+            return false;
+        }
+
+        if (!workflow.ReleaseFromBackpack())
+        {
+            error = "release_rack_failed";
+            return false;
+        }
+
+        rackSummoned = true;
+        Refresh();
+        if (backpackPanel != null)
+        {
+            backpackPanel.SetActive(false);
+        }
+
+        TexCore_BackpackChapterTabs.ShowDefault();
+        return true;
+    }
+
+    public void ApplyCollaborationSummonedState(bool summoned)
+    {
+        if (summoned)
+        {
+            rackSummoned = true;
+            if (workflow != null)
+            {
+                workflow.ApplyCollaborationSummoned(true);
+            }
+
+            if (backpackPanel != null)
+            {
+                backpackPanel.SetActive(false);
+            }
+
+            TexCore_BackpackChapterTabs.ShowDefault();
+        }
+        else
+        {
+            rackSummoned = false;
+        }
+
+        Refresh();
+    }
+
     private void SummonRack()
     {
+        if (!BpfStepAuthority.IsRemoteApplying && BpfCollaborationRequestApi.IsPlayingClient())
+        {
+            // M10 与 M11 复用同一背包控制器；按当前绑定工作流归属区分模块键。
+            string moduleKey = workflow != null &&
+                BpfCollaborationModuleRegistry.ResolveOwnerNodeName(workflow) == BpfCollaborationScope.M11
+                    ? "M11"
+                    : BpfCollaborationScope.M10;
+            if (BpfCollaborationRequestApi.RequestModuleAction(moduleKey, "SummonRack")
+                != BpfStepVerdict.Local)
+            {
+                return;
+            }
+        }
+
         if (workflow == null)
         {
             // The chapter bar can open this panel, but it must never let the
