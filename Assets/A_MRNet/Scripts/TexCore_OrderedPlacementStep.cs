@@ -313,6 +313,17 @@ public sealed class TexCore_OrderedPlacementStep : TexCore_InteracterBase, ITexC
         initialized = true;
     }
 
+    /// <summary>
+    /// M02 training retry: clear completion flags, disable manipulation and put
+    /// the source back at the pose captured before the first attempt.
+    /// </summary>
+    public void ResetForTrainingAttempt()
+    {
+        SetState(FinishState.未完成);
+        if (!initialized) CaptureStartPose();
+        ResetToStart();
+    }
+
     public bool IsWithinTargetTolerance()
     {
         if (target == null)

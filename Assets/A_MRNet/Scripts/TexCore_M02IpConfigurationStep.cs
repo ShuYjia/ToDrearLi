@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using Bpf.Diagnostics;
+using MRAdaptiveTraining;
 using MixedReality.Toolkit.UX;
 using UnityEngine;
 using UnityEngine.UI;
@@ -24,6 +26,34 @@ public sealed class TexCore_M02IpConfigurationStep : TexCore_InteracterBase, ITe
     private bool userCompleted;
 
     public bool WasCompletedByUser => userCompleted;
+
+    /// <summary>每次校验拒绝只触发一次，供训练适配层记录一个逻辑错误。</summary>
+    public event Action<string> ValidationRejected;
+
+    /// <summary>True when every bound IP field is empty; used to verify a clean reset.</summary>
+    public bool InputValuesAreEmpty
+    {
+        get
+        {
+            return (address == null || string.IsNullOrEmpty(address.text)) &&
+                   (subnetMask == null || string.IsNullOrEmpty(subnetMask.text)) &&
+                   (gateway == null || string.IsNullOrEmpty(gateway.text));
+        }
+    }
+
+    /// <summary>
+    /// Clears the step completion flags, guidance and typed IP values for a new
+    /// M02 training attempt.
+    /// </summary>
+    public void ResetForNewAttempt()
+    {
+        SetState(FinishState.未完成);
+        if (address != null) address.text = string.Empty;
+        if (subnetMask != null) subnetMask.text = string.Empty;
+        if (gateway != null) gateway.text = string.Empty;
+        ApplyButtonState();
+        HideGuidance();
+    }
 
     public void Configure(
         InputField addressField,
@@ -135,6 +165,7 @@ public sealed class TexCore_M02IpConfigurationStep : TexCore_InteracterBase, ITe
         {
             ShowValidationMessage("IP配置输入框未找到");
             RefreshGuidance();
+            ValidationRejected?.Invoke(M02TrainingErrorCodes.FromIpValidation("IP配置输入框未找到"));
             return;
         }
 
@@ -144,6 +175,7 @@ public sealed class TexCore_M02IpConfigurationStep : TexCore_InteracterBase, ITe
             // the player can correct the addresses.
             ShowValidationMessage(error);
             RefreshGuidance();
+            ValidationRejected?.Invoke(M02TrainingErrorCodes.FromIpValidation(error));
             return;
         }
 
