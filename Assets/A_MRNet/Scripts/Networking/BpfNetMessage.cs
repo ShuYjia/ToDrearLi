@@ -93,6 +93,8 @@ namespace Bpf.Networking
         public const string SnapshotManifest = "bpf/snapshot_manifest";
         /// <summary>协议 v6：纯视觉连续预览（如 M05 墨斗线，Host 转发，不可靠）。</summary>
         public const string ContinuousPreview = "bpf/continuous_preview";
+        /// <summary>Host 权威的场景物体镜像（节点根与步骤物体的可见度 + 本地 transform）。</summary>
+        public const string SceneMirror = "bpf/scene_mirror";
     }
 
     public static class BpfSnapshotSections

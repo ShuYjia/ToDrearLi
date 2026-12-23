@@ -61,6 +61,9 @@ public class NodePanelBase : TexCore_PlaneBase
     {
         if (string.IsNullOrEmpty(nodeName)) return;
 
+        int matchedCourses = 0;
+        int totalNodes = 0;
+        int activeNodes = 0;
         GameObject[] sceneRoots = SceneManager.GetActiveScene().GetRootGameObjects();
         foreach (GameObject sceneRoot in sceneRoots)
         {
@@ -90,12 +93,25 @@ public class NodePanelBase : TexCore_PlaneBase
                     if (!containsNode) continue;
                 }
 
+                matchedCourses++;
                 foreach (Transform nodeRoot in courseRoot)
                 {
-                    nodeRoot.gameObject.SetActive(nodeRoot.name == nodeName);
+                    bool active = nodeRoot.name == nodeName;
+                    nodeRoot.gameObject.SetActive(active);
+                    totalNodes++;
+                    if (active) activeNodes++;
                 }
             }
         }
+
+        BpfLog.Info(BpfLogCategory.Scene, "node_panel_base.set_scene_node_active",
+            "激活节点根 " + courseName + "/" + nodeName, null,
+            BpfLogField.Of("scene", SceneManager.GetActiveScene().name),
+            BpfLogField.Of("course", courseName ?? string.Empty),
+            BpfLogField.Of("node", nodeName),
+            BpfLogField.Of("matched_courses", matchedCourses),
+            BpfLogField.Of("nodes", totalNodes),
+            BpfLogField.Of("active", activeNodes));
     }
 
     public virtual void Start()

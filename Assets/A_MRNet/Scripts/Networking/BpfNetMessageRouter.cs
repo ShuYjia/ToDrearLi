@@ -95,6 +95,8 @@ namespace Bpf.Networking
                 BpfNetMessage.BusinessResult, BpfCollaborationRuntime.HandleBusinessResultMessage);
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.CollaborationState, BpfCollaborationRuntime.HandleCollaborationStateMessage);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.SceneMirror, BpfSceneMirror.HandleMessage);
 
             registered = true;
             BpfNetLog.Info(LogTag, "handlers_registered",

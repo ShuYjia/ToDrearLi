@@ -311,6 +311,7 @@ namespace Bpf.Networking
                 }
 
                 TickHostContinuity(boot);
+                BpfSceneMirror.HostTick();
             }
             else
             {
@@ -329,6 +330,7 @@ namespace Bpf.Networking
                 TryApplyStagedSnapshot();
                 TickPendingModuleRetries();
                 TickClientHealth(boot);
+                BpfSceneMirror.ClientTick();
             }
         }
 
@@ -403,6 +405,7 @@ namespace Bpf.Networking
             BpfObjectStateRegistry.Clear();
             BpfInteractiveRegistry.ResetSessionState();
             BpfStepAuthority.SetRemoteApplying(false);
+            BpfSceneMirror.ResetSessionState();
             BpfCollaborationModuleRegistry.ResetAll();
         }
 

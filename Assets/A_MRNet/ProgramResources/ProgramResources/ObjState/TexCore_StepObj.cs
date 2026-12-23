@@ -193,7 +193,12 @@ public class TexCore_StepObj : MonoBehaviour
             return;
         }
 
-        ApplyStateForContext(_node, _topic, _step);
+        int activeSteps = ApplyStateForContext(_node, _topic, _step);
+        BpfLog.Info(BpfLogCategory.Scene, "step_obj.message_state", "步骤状态已应用", null,
+            BpfLogField.Of("node", _node),
+            BpfLogField.Of("topic", _topic),
+            BpfLogField.Of("step", _step),
+            BpfLogField.Of("active_steps", activeSteps));
     }
 
     /// <summary>
@@ -244,9 +249,10 @@ public class TexCore_StepObj : MonoBehaviour
         return true;
     }
 
-    private void ApplyStateForContext(int node, int topic, int step)
+    private int ApplyStateForContext(int node, int topic, int step)
     {
         HashSet<TexCore_InteracterBase> applied = new HashSet<TexCore_InteracterBase>();
+        int activeSteps = 0;
         for (int i = 0; i < interacterObjs.Count; i++)
         {
             NodeObjs nodeObjs = interacterObjs[i];
@@ -287,9 +293,23 @@ public class TexCore_StepObj : MonoBehaviour
 
                         item.SetState(desired);
                     }
+
+                    if (stepObjs.stepObjs != null)
+                    {
+                        for (int m = 0; m < stepObjs.stepObjs.Count; m++)
+                        {
+                            GameObject stepObject = stepObjs.stepObjs[m];
+                            if (stepObject != null && stepObject.activeSelf)
+                            {
+                                activeSteps++;
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        return activeSteps;
     }
 
     private static int CompareContext(int currentNode, int currentTopic, int currentStep,
