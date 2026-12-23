@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Bpf.Networking
 {
@@ -32,15 +33,30 @@ namespace Bpf.Networking
         }
 
         private bool referenceScanAttempted;
+        private int referenceSceneHandle = -1;
+        private bool wasActiveNode;
 
         private void EnsureReferences()
         {
-            if (referenceScanAttempted)
+            Scene activeScene = SceneManager.GetActiveScene();
+            bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                StringComparison.Ordinal);
+            bool missing = checkpointStep == null || drillNearest == null || robot == null;
+            bool mustRescan = !referenceScanAttempted ||
+                activeScene.handle != referenceSceneHandle ||
+                (activeNode && (missing || !wasActiveNode)) ||
+                (wasActiveNode && !activeNode && missing);
+            wasActiveNode = activeNode;
+            if (!mustRescan)
             {
                 return;
             }
 
             referenceScanAttempted = true;
+            referenceSceneHandle = activeScene.handle;
+            checkpointStep = null;
+            drillNearest = null;
+            robot = null;
             TexCore_PassiveUIEventStep[] steps =
                 FindObjectsOfType<TexCore_PassiveUIEventStep>(true);
             for (int i = 0; i < steps.Length; i++)
@@ -138,6 +154,11 @@ namespace Bpf.Networking
                 }
             }
 
+            if (robot != null)
+            {
+                map["r.active"] = robot.gameObject.activeInHierarchy ? "True" : "False";
+            }
+
             return map.Count > 0 ? BpfCollabJson.Serialize(map) : string.Empty;
         }
 
@@ -148,16 +169,25 @@ namespace Bpf.Networking
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
             if (map.Count == 0) return true;
 
+            bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                StringComparison.Ordinal);
             string checkpointJson = ExtractWithPrefix(map, "p.");
-            if (!string.IsNullOrEmpty(checkpointJson) && checkpointStep == null)
+            string drillJson = ExtractWithPrefix(map, "d.");
+            bool missing = (!string.IsNullOrEmpty(checkpointJson) && checkpointStep == null) ||
+                (!string.IsNullOrEmpty(drillJson) && drillNearest == null) ||
+                (map.ContainsKey("r.active") && robot == null);
+            if (missing)
             {
-                return false;
+                return !activeNode;
             }
 
-            string drillJson = ExtractWithPrefix(map, "d.");
-            if (!string.IsNullOrEmpty(drillJson) && drillNearest == null)
+            if (robot != null && map.ContainsKey("r.active"))
             {
-                return false;
+                bool active = BpfCollabJson.GetBool(map, "r.active", true);
+                if (robot.gameObject.activeSelf != active)
+                {
+                    robot.gameObject.SetActive(active);
+                }
             }
 
             if (checkpointStep != null && !string.IsNullOrEmpty(checkpointJson))
@@ -179,6 +209,8 @@ namespace Bpf.Networking
             drillNearest = null;
             robot = null;
             referenceScanAttempted = false;
+            referenceSceneHandle = -1;
+            wasActiveNode = false;
         }
 
         private static float ReadFloat(string json, string key, float fallback = 0f)

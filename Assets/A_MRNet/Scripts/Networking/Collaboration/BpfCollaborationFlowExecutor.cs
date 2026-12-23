@@ -180,6 +180,8 @@ namespace Bpf.Networking
             }
 
             video.Skip();
+            BpfNetLog.Info("Bpf|Flow", "video_skip_executed",
+                "Host 权威跳过视频题：" + active.datas.name);
             return BpfAuthorityExecutionResult.Ok(true);
         }
 

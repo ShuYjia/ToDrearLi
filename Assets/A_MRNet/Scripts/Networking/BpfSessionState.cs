@@ -41,6 +41,7 @@ namespace Bpf.Networking
         {
             Instance = this;
             phaseValue.OnValueChanged += HandlePhaseChanged;
+            MirrorPhaseToBootstrap(Phase);
             calibration = GetComponent<BpfSessionCalibration>();
             if (calibration == null)
             {
@@ -93,10 +94,7 @@ namespace Bpf.Networking
             // 让大厅 UI、连接审批（BpfConnectionApproval）与业务桥接
             // （BpfTexCoreNetworkBridge）等既有消费方读到真实阶段，
             // 否则校准完成后它们仍停留在 Lobby，业务点击会被误拦。
-            if (BpfNetworkBootstrap.Instance != null)
-            {
-                BpfNetworkBootstrap.Instance.SetSessionPhase((BpfSessionPhase)current);
-            }
+            MirrorPhaseToBootstrap((BpfSessionPhase)current);
 
             // Client 侧补发采集提示：BeginCalibration 里的 RaisePointHint 是本地静态
             // 事件，只有 Host 会收到。Client 只同步到阶段，采集器不会进入等待状态，
@@ -104,6 +102,14 @@ namespace Bpf.Networking
             if (!IsServer && (BpfSessionPhase)current == BpfSessionPhase.Calibrating)
             {
                 BpfSessionCalibration.NotifyPointHint(1);
+            }
+        }
+
+        private static void MirrorPhaseToBootstrap(BpfSessionPhase phase)
+        {
+            if (BpfNetworkBootstrap.Instance != null)
+            {
+                BpfNetworkBootstrap.Instance.SetSessionPhase(phase);
             }
         }
     }

@@ -101,7 +101,12 @@ namespace Bpf.Networking
         {
             if (string.IsNullOrEmpty(stateJson)) return true;
             TexCore_RackAssemblyController controller = FindController();
-            if (controller == null) return false;
+            if (controller == null)
+            {
+                bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                    StringComparison.Ordinal);
+                return !activeNode;
+            }
 
             int stepIndex = BpfCollabJson.GetInt(stateJson, "stepIndex", controller.ActiveStepIndex);
             bool active = BpfCollabJson.GetBool(stateJson, "active", controller.IsStepActive);

@@ -109,13 +109,17 @@ namespace Bpf.Networking
                 return true;
             }
 
+            int missing = 0;
             for (int i = 0; i < items.Count; i++)
             {
                 BpfInteractiveSnapshotItem item = items[i];
                 BpfInteractiveObject obj = Find(item.id);
                 if (obj == null)
                 {
-                    return false;
+                    missing++;
+                    BpfNetLog.Warning(LogTag, "snapshot_interactive_missing",
+                        "快照抓取物本地缺失，已跳过：" + item.id);
+                    continue;
                 }
 
                 BpfSessionTransform sessionTransform = BpfSessionCalibration.LocalTransform;
@@ -132,6 +136,12 @@ namespace Bpf.Networking
                 bool locked = (item.flags & BpfInteractivePoseFlags.Locked) != 0;
                 obj.SetLocked(locked);
                 obj.ApplyResult(true, item.held, item.ownerClientId, locked);
+            }
+
+            if (missing > 0)
+            {
+                BpfNetLog.Info(LogTag, "snapshot_interactive_missing_summary",
+                    "快照抓取物缺失 " + missing + "/" + items.Count + " 项，其余已应用");
             }
 
             return true;
@@ -230,6 +240,48 @@ namespace Bpf.Networking
                 BpfNetLog.Info(LogTag, "scene_scanned",
                     "已为 " + attached + " 个抓取物自动挂载联机组件（共注册 " + Count
                     + " 个，ID 表版本 " + BpfObjectIds.SceneMapVersion + "）");
+            }
+        }
+
+        /// <summary>
+        /// 快照应用/切题后补挂运行期新产生或新激活的抓取物（不重建场景 ID 表，避免已注册 ID 漂移）。
+        /// </summary>
+        public static void RescanActiveSceneObjects()
+        {
+            if (!Application.isPlaying)
+            {
+                return;
+            }
+
+            ObjectManipulator[] manipulators = Object.FindObjectsOfType<ObjectManipulator>(true);
+            if (manipulators == null)
+            {
+                return;
+            }
+
+            int attached = 0;
+            for (int i = 0; i < manipulators.Length; i++)
+            {
+                ObjectManipulator manipulator = manipulators[i];
+                if (manipulator == null)
+                {
+                    continue;
+                }
+
+                GameObject go = manipulator.gameObject;
+                if (go.GetComponent<BpfInteractiveObject>() != null)
+                {
+                    continue;
+                }
+
+                go.AddComponent<BpfInteractiveObject>();
+                attached++;
+            }
+
+            if (attached > 0)
+            {
+                BpfNetLog.Info(LogTag, "scene_rescanned",
+                    "已补挂 " + attached + " 个抓取物联机组件（共注册 " + Count + " 个）");
             }
         }
 

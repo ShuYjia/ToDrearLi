@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Bpf.Networking
 {
@@ -31,15 +32,29 @@ namespace Bpf.Networking
         }
 
         private bool referenceScanAttempted;
+        private int referenceSceneHandle = -1;
+        private bool wasActiveNode;
 
         private void EnsureReferences()
         {
-            if (referenceScanAttempted)
+            Scene activeScene = SceneManager.GetActiveScene();
+            bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                StringComparison.Ordinal);
+            bool missing = workflow == null || backpack == null;
+            bool mustRescan = !referenceScanAttempted ||
+                activeScene.handle != referenceSceneHandle ||
+                (activeNode && (missing || !wasActiveNode)) ||
+                (wasActiveNode && !activeNode && missing);
+            wasActiveNode = activeNode;
+            if (!mustRescan)
             {
                 return;
             }
 
             referenceScanAttempted = true;
+            referenceSceneHandle = activeScene.handle;
+            workflow = null;
+            backpack = null;
             TexCore_RackEntryWorkflowStep[] all = FindObjectsOfType<TexCore_RackEntryWorkflowStep>(true);
             for (int i = 0; i < all.Length; i++)
             {
@@ -132,7 +147,7 @@ namespace Bpf.Networking
 
             if (workflowMap.Count > 0 && workflow == null)
             {
-                return false;
+                return !activeOwner;
             }
 
             if (activeOwner && map.ContainsKey("b.summoned") && backpack == null && workflow == null)
@@ -167,6 +182,8 @@ namespace Bpf.Networking
             workflow = null;
             backpack = null;
             referenceScanAttempted = false;
+            referenceSceneHandle = -1;
+            wasActiveNode = false;
         }
 
         private static string ExtractCommand(string actionKey)

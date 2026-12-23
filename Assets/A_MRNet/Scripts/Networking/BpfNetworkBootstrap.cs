@@ -71,7 +71,19 @@ namespace Bpf.Networking
         public BpfCalibrationCapture CalibrationCapture => calibrationCapture;
 
         /// <summary>会话阶段（Host 权威；业务判定统一用本值）。</summary>
-        public BpfSessionPhase SessionPhase => sessionPhase;
+        public BpfSessionPhase SessionPhase
+        {
+            get
+            {
+                BpfSessionState state = BpfSessionState.Instance;
+                if (state != null && state.IsSpawned)
+                {
+                    return state.Phase;
+                }
+
+                return sessionPhase;
+            }
+        }
 
         public event Action<BpfSessionPhase> SessionPhaseChanged;
 
@@ -378,6 +390,13 @@ namespace Bpf.Networking
             BpfSessionPhase previous = sessionPhase;
             sessionPhase = next;
             BpfNetLog.Info(LogTag, "phase_changed", previous + " -> " + next);
+            if (next == BpfSessionPhase.Playing && previous != BpfSessionPhase.Playing)
+            {
+                BpfNetLog.Info(LogTag, "phase_playing",
+                    "会话已进入 Playing（isServer="
+                    + (networkManager != null && networkManager.IsServer) + "）");
+            }
+
             SessionPhaseChanged?.Invoke(next);
         }
 

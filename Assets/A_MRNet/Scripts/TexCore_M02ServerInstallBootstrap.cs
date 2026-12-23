@@ -230,10 +230,19 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
         return reporter.state == FinishState.已完成;
     }
 
-    /// <summary>Client 应用 Host USB 已取出状态（只切视觉/步骤，不发起本地请求）。</summary>
+    /// <summary>Client 应用 Host USB 取出/收回状态（只切视觉/步骤，不发起本地请求）。</summary>
     public void ApplyUsbSummonedFromCollaboration(bool summoned)
     {
-        if (!summoned || usb == null) return;
+        if (!summoned)
+        {
+            usbSummoned = false;
+            if (usbStep != null) usbStep.ResetForTrainingAttempt();
+            if (usb != null && usb.gameObject.activeSelf) usb.gameObject.SetActive(false);
+            presentationDirty = true;
+            return;
+        }
+
+        if (usb == null) return;
         if (nodeRoot != null) nodeRoot.gameObject.SetActive(true);
         usb.gameObject.SetActive(true);
         TexCore_BackpackPhysics.Stabilize(usb.gameObject);
@@ -270,12 +279,29 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
     }
 
 
-    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-    private static void InstallIntoScene()
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+    private static void RegisterSceneLoadHandler()
     {
-        Scene scene = SceneManager.GetActiveScene();
+        SceneManager.sceneLoaded -= HandleSceneLoadedForInstall;
+        SceneManager.sceneLoaded += HandleSceneLoadedForInstall;
+    }
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    private static void InstallIntoActiveScene()
+    {
+        InstallIntoScene(SceneManager.GetActiveScene());
+    }
+
+    private static void HandleSceneLoadedForInstall(Scene scene, LoadSceneMode mode)
+    {
+        InstallIntoScene(scene);
+    }
+
+    private static void InstallIntoScene(Scene scene)
+    {
         if (!scene.IsValid() || !IsTargetScene(scene.name)) return;
-        TexCore_StepObj steps = FindSceneComponent<TexCore_StepObj>("StepObjs");
+        TexCore_StepObj steps = Resources.FindObjectsOfTypeAll<TexCore_StepObj>()
+            .FirstOrDefault(value => value != null && value.gameObject.scene == scene && value.name == "StepObjs");
         if (steps != null && steps.GetComponent<TexCore_M02ServerInstallBootstrap>() == null)
             steps.gameObject.AddComponent<TexCore_M02ServerInstallBootstrap>();
     }

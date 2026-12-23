@@ -303,6 +303,18 @@ namespace Bpf.Networking
             return Serialize(map);
         }
 
+        /// <summary>统一模块状态字符串：null/空白/"{}" 规范为 "{}"，避免两端哈希不一致。</summary>
+        public static string NormalizeState(string stateJson)
+        {
+            string text = stateJson ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return "{}";
+            }
+
+            return string.Equals(text.Trim(), "{}", StringComparison.Ordinal) ? "{}" : text;
+        }
+
         public static Dictionary<string, string> Parse(string json)
         {
             Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);

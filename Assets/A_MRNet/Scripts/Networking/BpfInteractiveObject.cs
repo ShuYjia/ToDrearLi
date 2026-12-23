@@ -120,11 +120,8 @@ namespace Bpf.Networking
             {
                 grabGate.ClearGate(this);
             }
-            if (registered)
-            {
-                BpfInteractiveRegistry.Unregister(this);
-                registered = false;
-            }
+            // 不随 OnDisable 注销：节点/步骤激活顺序不同会导致两端注册集合不一致，
+            // 快照也会因本地缺少对象而失败。仅在 OnDestroy 真正销毁时注销。
         }
 
         private void OnDestroy()
@@ -132,6 +129,11 @@ namespace Bpf.Networking
             if (grabGate != null)
             {
                 grabGate.ClearGate(this);
+            }
+            if (registered)
+            {
+                BpfInteractiveRegistry.Unregister(this);
+                registered = false;
             }
             BpfObjectIds.UnregisterRuntimeId(transform);
             if (id.runtimeInstanceId != 0)

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System;
 using UnityEngine;
 using UnityEngine.UI;
 using UnityEngine.Video;
@@ -14,7 +15,11 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
     public RawImage videoSurface;
     public GameObject btn_Skip;
 
+    private const float SkipRetryInterval = 1f;
+
     private bool isCompleted;
+    private bool completionRequested;
+    private float nextSkipRequestTime;
     private RenderTexture runtimeVideoTexture;
     private TexCore_LocalViewVideoFollower localViewFollower;
 
@@ -34,6 +39,8 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
     public override void OnEnable()
     {
         isCompleted = false;
+        completionRequested = false;
+        nextSkipRequestTime = 0f;
         ResolveReferences();
         RegisterVideoEvents();
 
@@ -52,13 +59,13 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
         if (videoPlayer == null || videoPlayer.clip == null)
         {
             BpfLog.Warning(BpfLogCategory.Scene, "tex_core_video_topic.on_enable", "Video topic has no VideoClip: " + name);
-            Invoke(nameof(CompleteTopic), 0f);
+            Invoke(nameof(HandleAutoComplete), 0f);
             return;
         }
 
         if (!ConfigureWorldSpacePlacement())
         {
-            Invoke(nameof(CompleteTopic), 0f);
+            Invoke(nameof(HandleAutoComplete), 0f);
             return;
         }
 
@@ -70,6 +77,8 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
     public override void OnDisable()
     {
         CancelInvoke(nameof(CompleteTopic));
+        CancelInvoke(nameof(HandleAutoComplete));
+        completionRequested = false;
         UnregisterVideoEvents();
 
         if (videoPlayer != null)
@@ -96,7 +105,88 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
 
     public void Skip()
     {
-        CompleteTopic();
+        if (isCompleted || !isActiveAndEnabled)
+        {
+            return;
+        }
+
+        if (IsSharedClient())
+        {
+            RequestHostSkip();
+            return;
+        }
+
+        CompleteLocalTopic();
+    }
+
+    private void Update()
+    {
+        if (!completionRequested || isCompleted || !isActiveAndEnabled)
+        {
+            return;
+        }
+
+        if (datas != null)
+        {
+            string activeTopic = BpfStepAuthority.ActiveTopicName();
+            if (!string.IsNullOrEmpty(activeTopic) &&
+                !string.Equals(activeTopic, datas.name, StringComparison.Ordinal))
+            {
+                completionRequested = false;
+                return;
+            }
+        }
+
+        if (Time.unscaledTime >= nextSkipRequestTime)
+        {
+            RequestHostSkip();
+        }
+    }
+
+    private void HandleAutoComplete()
+    {
+        if (isCompleted || !isActiveAndEnabled)
+        {
+            return;
+        }
+
+        if (IsSharedClient())
+        {
+            RequestHostSkip();
+            return;
+        }
+
+        CompleteLocalTopic();
+    }
+
+    private static bool IsSharedClient()
+    {
+        if (!BpfCollaborationRequestApi.IsInSharedSession())
+        {
+            return false;
+        }
+
+        BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
+        return boot != null && boot.NetworkManager != null && !boot.NetworkManager.IsHost;
+    }
+
+    private void RequestHostSkip()
+    {
+        if (completionRequested && Time.unscaledTime < nextSkipRequestTime)
+        {
+            return;
+        }
+
+        completionRequested = true;
+        nextSkipRequestTime = Time.unscaledTime + SkipRetryInterval;
+        BpfStepVerdict verdict = BpfCollaborationRequestApi.RequestFlow(
+            BpfFlowAction.Skip,
+            BpfStepAuthority.ActiveNodeName(),
+            BpfStepAuthority.ActiveTopicName(),
+            null);
+        BpfLog.Info(BpfLogCategory.Scene, "tex_core_video_topic.video_skip_request",
+            "Client 请求 Host 跳过视频题：" + (datas != null ? datas.name : name)
+            + " verdict=" + verdict);
     }
 
     private void ResolveReferences()
@@ -365,6 +455,24 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
     }
 
     private void CompleteTopic()
+    {
+        if (isCompleted || !isActiveAndEnabled)
+        {
+            return;
+        }
+
+        if (IsSharedClient() && !BpfStepAuthority.IsRemoteApplying)
+        {
+            // Client 不本地完成/停播/NextTopic：视频题未提交步骤，本地推进会被 Host
+            // 以 topic_not_submitted 拒绝，导致一端停播而其他端仍在播放。
+            RequestHostSkip();
+            return;
+        }
+
+        CompleteLocalTopic();
+    }
+
+    private void CompleteLocalTopic()
     {
         if (isCompleted || !isActiveAndEnabled)
         {

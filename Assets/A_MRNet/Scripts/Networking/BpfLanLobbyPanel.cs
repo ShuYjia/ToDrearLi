@@ -350,6 +350,7 @@ namespace Bpf.Networking
 
             RefreshInteractables();
             RefreshVisibility();
+            RefreshCompactSyncStatus();
             if (panelShown)
             {
                 RefreshPlacement(immediate: true);
@@ -455,6 +456,23 @@ namespace Bpf.Networking
 
             RefreshInteractables();
             RefreshVisibility();
+            RefreshCompactSyncStatus();
+        }
+
+        private void RefreshCompactSyncStatus()
+        {
+            if (!compact || statusText == null)
+            {
+                return;
+            }
+
+            BpfSessionPhase phase = bootstrap != null
+                ? bootstrap.SessionPhase
+                : BpfSessionPhase.Offline;
+            if (phase == BpfSessionPhase.Lobby || phase == BpfSessionPhase.Calibrating)
+            {
+                SetStatus("协作同步尚未开启：请先完成校准", true);
+            }
         }
 
         // ------------------------------------------------------------ 画布
@@ -775,6 +793,12 @@ namespace Bpf.Networking
             // 校准区在大堂（等房主点开始）和校准中（提示采点）都可见；
             // 进入 Playing 后由 ApplyPhaseVisibility 自动隐藏整个主面板。
             ApplyPhaseVisibility(phase);
+
+            if (compact && (phase == BpfSessionPhase.Lobby || phase == BpfSessionPhase.Calibrating))
+            {
+                SetStatus("协作同步尚未开启：请先完成校准", true);
+                return;
+            }
 
             SetStatus(phase == BpfSessionPhase.Playing
                 ? "校准完成，协作进行中"

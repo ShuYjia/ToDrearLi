@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Bpf.Networking
 {
@@ -32,15 +33,27 @@ namespace Bpf.Networking
         }
 
         private bool referenceScanAttempted;
+        private int referenceSceneHandle = -1;
+        private bool wasActiveNode;
 
         private void EnsureReferences()
         {
-            if (referenceScanAttempted)
+            Scene activeScene = SceneManager.GetActiveScene();
+            bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                StringComparison.Ordinal);
+            bool missing = screwSequence == null || backpack == null;
+            bool mustRescan = !referenceScanAttempted ||
+                activeScene.handle != referenceSceneHandle ||
+                (activeNode && (missing || !wasActiveNode)) ||
+                (wasActiveNode && !activeNode && missing);
+            wasActiveNode = activeNode;
+            if (!mustRescan)
             {
                 return;
             }
 
             referenceScanAttempted = true;
+            referenceSceneHandle = activeScene.handle;
             screwSequence = FindObjectOfType<TexCore_0809M08ScrewSequence>(true);
             lidGate = FindObjectOfType<TexCore_M08BoxLidGate>(true);
             backpack = FindObjectOfType<TexCore_08BackpackController>(true);
@@ -136,16 +149,13 @@ namespace Bpf.Networking
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
             if (map.Count == 0) return true;
 
+            bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                StringComparison.Ordinal);
             string seqJson = ExtractWithPrefix(map, "s.");
-            if (!string.IsNullOrEmpty(seqJson) && screwSequence == null)
+            if ((!string.IsNullOrEmpty(seqJson) && screwSequence == null) ||
+                (map.ContainsKey("b.activeKey") && backpack == null))
             {
-                return false;
-            }
-
-            if (map.ContainsKey("b.activeKey") && backpack == null &&
-                string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName, StringComparison.Ordinal))
-            {
-                return false;
+                return !activeNode;
             }
 
             if (screwSequence != null && !string.IsNullOrEmpty(seqJson))
@@ -175,6 +185,8 @@ namespace Bpf.Networking
             lidGate = null;
             backpack = null;
             referenceScanAttempted = false;
+            referenceSceneHandle = -1;
+            wasActiveNode = false;
         }
 
         private static void MergeWithPrefix(Dictionary<string, string> target, string prefix, string json)

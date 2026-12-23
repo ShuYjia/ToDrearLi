@@ -2,6 +2,7 @@ using System.Collections;
 using UnityEngine;
 using UnityEngine.Video;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 public class TexCore_VideoManager : MonoBehaviour
 {
@@ -51,6 +52,11 @@ public class TexCore_VideoManager : MonoBehaviour
 
     public void Play(string videoName)
     {
+        if (BpfSessionAVSync.TryForwardClientAction("video", videoName, 0))
+        {
+            return;
+        }
+
         AvPlayInterceptor?.Invoke("video", videoName, 0);
 
         StartCoroutine(PlayVideo(videoName));
@@ -128,6 +134,11 @@ public class TexCore_VideoManager : MonoBehaviour
 
     public void Exit()
     {
+        if (BpfSessionAVSync.TryForwardClientAction("videostop", string.Empty, 0))
+        {
+            return;
+        }
+
         AvPlayInterceptor?.Invoke("videostop", string.Empty, 0);
 
         videoPlayer.enabled = false;
@@ -137,7 +148,13 @@ public class TexCore_VideoManager : MonoBehaviour
     public void SetPlay()
     {
         // 联机广播取切换后的目标状态（此刻 isPlay 还是旧值）
-        AvPlayInterceptor?.Invoke(isPlay ? "videopause" : "videoresume", string.Empty, 0);
+        string kind = isPlay ? "videopause" : "videoresume";
+        if (BpfSessionAVSync.TryForwardClientAction(kind, string.Empty, 0))
+        {
+            return;
+        }
+
+        AvPlayInterceptor?.Invoke(kind, string.Empty, 0);
 
         if (isPlay)
         {
@@ -154,6 +171,11 @@ public class TexCore_VideoManager : MonoBehaviour
     /// <summary>联机同步用：直接暂停（不带切换语义，避免状态错位）。</summary>
     public void PauseDirect()
     {
+        if (BpfSessionAVSync.TryForwardClientAction("videopause", string.Empty, 0))
+        {
+            return;
+        }
+
         isPlay = false;
         videoPlayer.Pause();
     }
@@ -161,6 +183,11 @@ public class TexCore_VideoManager : MonoBehaviour
     /// <summary>联机同步用：直接续播。</summary>
     public void ResumeDirect()
     {
+        if (BpfSessionAVSync.TryForwardClientAction("videoresume", string.Empty, 0))
+        {
+            return;
+        }
+
         isPlay = true;
         videoPlayer.Play();
     }

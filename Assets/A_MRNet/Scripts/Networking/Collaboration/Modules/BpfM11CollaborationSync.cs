@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Bpf.Networking
 {
@@ -32,15 +33,29 @@ namespace Bpf.Networking
         }
 
         private bool referenceScanAttempted;
+        private int referenceSceneHandle = -1;
+        private bool wasActiveNode;
 
         private void EnsureReferences()
         {
-            if (referenceScanAttempted)
+            Scene activeScene = SceneManager.GetActiveScene();
+            bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                StringComparison.Ordinal);
+            bool missing = workflow == null || backpack == null || steps.Count == 0;
+            bool mustRescan = !referenceScanAttempted ||
+                activeScene.handle != referenceSceneHandle ||
+                (activeNode && (missing || !wasActiveNode)) ||
+                (wasActiveNode && !activeNode && missing);
+            wasActiveNode = activeNode;
+            if (!mustRescan)
             {
                 return;
             }
 
             referenceScanAttempted = true;
+            referenceSceneHandle = activeScene.handle;
+            workflow = null;
+            backpack = null;
             TexCore_RackEntryWorkflowStep[] all = FindObjectsOfType<TexCore_RackEntryWorkflowStep>(true);
             for (int i = 0; i < all.Length; i++)
             {
@@ -127,22 +142,26 @@ namespace Bpf.Networking
                 map["b.summoned"] = activeOwner && backpack.IsRackSummoned ? "True" : "False";
             }
 
-            map["stepCount"] = steps.Count.ToString();
-            for (int i = 0; i < steps.Count; i++)
+            if (steps.Count > 0)
             {
-                Component component = steps[i] as Component;
-                ITexCoreUserCompletionStatus status = steps[i] as ITexCoreUserCompletionStatus;
-                bool done = status != null && status.WasCompletedByUser;
-                TexCore_InteracterBase interacter = steps[i] as TexCore_InteracterBase;
-                if (!done && interacter != null)
+                map["stepCount"] = steps.Count.ToString();
+                for (int i = 0; i < steps.Count; i++)
                 {
-                    done = interacter.state == FinishState.已完成;
+                    Component component = steps[i] as Component;
+                    ITexCoreUserCompletionStatus status = steps[i] as ITexCoreUserCompletionStatus;
+                    bool done = status != null && status.WasCompletedByUser;
+                    TexCore_InteracterBase interacter = steps[i] as TexCore_InteracterBase;
+                    if (!done && interacter != null)
+                    {
+                        done = interacter.state == FinishState.已完成;
+                    }
+
+                    map["s" + i + ".name"] = component != null ? component.name : string.Empty;
+                    map["s" + i + ".done"] = done ? "True" : "False";
                 }
-                map["s" + i + ".name"] = component != null ? component.name : string.Empty;
-                map["s" + i + ".done"] = done ? "True" : "False";
             }
 
-            return BpfCollabJson.Serialize(map);
+            return map.Count > 0 ? BpfCollabJson.Serialize(map) : string.Empty;
         }
 
         public bool ApplyRemoteState(string stateJson, int stateVersion)
@@ -166,7 +185,7 @@ namespace Bpf.Networking
 
             if (workflowMap.Count > 0 && workflow == null)
             {
-                return false;
+                return !activeOwner;
             }
 
             if (activeOwner && map.ContainsKey("b.summoned") && backpack == null && workflow == null)
@@ -214,6 +233,8 @@ namespace Bpf.Networking
             backpack = null;
             steps.Clear();
             referenceScanAttempted = false;
+            referenceSceneHandle = -1;
+            wasActiveNode = false;
         }
 
         private static string ExtractCommand(string actionKey)

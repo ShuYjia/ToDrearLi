@@ -32,6 +32,15 @@ namespace Bpf.Networking
             public int stateVersion;
         }
 
+        private sealed class PendingModuleRetry
+        {
+            public string nodeName;
+            public string moduleKey;
+            public string stateJson;
+            public int stateVersion;
+            public float lastAttemptTime;
+        }
+
         private struct PoseSample
         {
             public Vector3 position;
@@ -58,9 +67,17 @@ namespace Bpf.Networking
             new Dictionary<string, int>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> lastModuleStates =
             new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, PendingModuleRetry> pendingModuleRetries =
+            new Dictionary<string, PendingModuleRetry>(StringComparer.Ordinal);
+        private float nextPendingModuleRetryTime;
+        private int snapshotApplyFailureCount;
 
         private bool sessionActive;
         private float nextHeartbeatTime;
+        private float nextWaitingCalibrationLogTime;
+        private bool hostStateEventsRegistered;
+        private bool hostStateDirty;
+        private float nextHostFallbackSyncTime;
         private float nextContinuousTickTime;
         private float nextAckTime;
         private float lastAuthoritativeReceiveTime;
@@ -158,12 +175,91 @@ namespace Bpf.Networking
             Instance = this;
         }
 
+        private void OnEnable()
+        {
+            RegisterHostStateEvents();
+            SceneManager.sceneLoaded -= HandleRuntimeSceneLoaded;
+            SceneManager.sceneLoaded += HandleRuntimeSceneLoaded;
+        }
+
+        private void OnDisable()
+        {
+            UnregisterHostStateEvents();
+            SceneManager.sceneLoaded -= HandleRuntimeSceneLoaded;
+        }
+
         private void OnDestroy()
         {
+            UnregisterHostStateEvents();
+            SceneManager.sceneLoaded -= HandleRuntimeSceneLoaded;
             if (Instance == this)
             {
                 Instance = null;
             }
+        }
+
+        private void HandleRuntimeSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            hostStateDirty = true;
+            nextHostFallbackSyncTime = 0f;
+            UnregisterHostStateEvents();
+            RegisterHostStateEvents();
+        }
+
+        private void RegisterHostStateEvents()
+        {
+            if (hostStateEventsRegistered)
+            {
+                return;
+            }
+
+            try
+            {
+                TexCore_EventCenter.AddListener<string>(TexCore_EventType.更新节点, OnHostStateStringEvent);
+                TexCore_EventCenter.AddListener<string>(TexCore_EventType.更新题目, OnHostStateStringEvent);
+                TexCore_EventCenter.AddListener<string>(TexCore_EventType.完成题目, OnHostStateStringEvent);
+                TexCore_EventCenter.AddListener<int, int, int>(
+                    TexCore_EventType.设置物体状态, OnHostObjectStateEvent);
+                hostStateEventsRegistered = true;
+            }
+            catch (Exception)
+            {
+                // 场景加载期间共享事件表可能暂不可用，下一帧/场景加载后重试注册。
+                hostStateEventsRegistered = false;
+            }
+        }
+
+        private void UnregisterHostStateEvents()
+        {
+            if (!hostStateEventsRegistered)
+            {
+                return;
+            }
+
+            try
+            {
+                TexCore_EventCenter.RemoveListener<string>(TexCore_EventType.更新节点, OnHostStateStringEvent);
+                TexCore_EventCenter.RemoveListener<string>(TexCore_EventType.更新题目, OnHostStateStringEvent);
+                TexCore_EventCenter.RemoveListener<string>(TexCore_EventType.完成题目, OnHostStateStringEvent);
+                TexCore_EventCenter.RemoveListener<int, int, int>(
+                    TexCore_EventType.设置物体状态, OnHostObjectStateEvent);
+            }
+            catch (Exception)
+            {
+                // 另一个场景组件可能已清空共享事件表。
+            }
+
+            hostStateEventsRegistered = false;
+        }
+
+        private void OnHostStateStringEvent(string _)
+        {
+            hostStateDirty = true;
+        }
+
+        private void OnHostObjectStateEvent(int _, int __, int ___)
+        {
+            hostStateDirty = true;
         }
 
         private void Update()
@@ -183,6 +279,13 @@ namespace Bpf.Networking
             sessionActive = true;
             if (boot.SessionPhase != BpfSessionPhase.Playing)
             {
+                if (Time.unscaledTime >= nextWaitingCalibrationLogTime)
+                {
+                    nextWaitingCalibrationLogTime = Time.unscaledTime + 2f;
+                    BpfNetLog.Warning(LogTag, "sync_waiting_for_calibration",
+                        "协作同步尚未开启：当前会话阶段=" + boot.SessionPhase + "，请先完成校准");
+                }
+
                 return;
             }
 
@@ -194,7 +297,19 @@ namespace Bpf.Networking
                 }
 
                 EnsureHostContextCaptured();
-                SyncHostStateIfNeeded();
+                float now = Time.unscaledTime;
+                if (hostStateDirty)
+                {
+                    hostStateDirty = false;
+                    SyncHostStateIfNeeded();
+                    nextHostFallbackSyncTime = now + 0.1f;
+                }
+                else if (now >= nextHostFallbackSyncTime)
+                {
+                    nextHostFallbackSyncTime = now + 0.1f;
+                    SyncHostStateIfNeeded();
+                }
+
                 TickHostContinuity(boot);
             }
             else
@@ -212,6 +327,7 @@ namespace Bpf.Networking
                 ApplyPendingRemoteTopic();
                 TryProcessPendingCommit();
                 TryApplyStagedSnapshot();
+                TickPendingModuleRetries();
                 TickClientHealth(boot);
             }
         }
@@ -224,6 +340,9 @@ namespace Bpf.Networking
             localClaims.Clear();
             appliedModuleVersions.Clear();
             lastModuleStates.Clear();
+            pendingModuleRetries.Clear();
+            nextPendingModuleRetryTime = 0f;
+            snapshotApplyFailureCount = 0;
             snapshotAssembler.Reset();
             liveAssembler.Reset();
             liveChunkMeta.Clear();
@@ -254,6 +373,9 @@ namespace Bpf.Networking
             pendingCommitSince = 0f;
             lastClaimSeq = 0;
             nextHeartbeatTime = 0f;
+            nextWaitingCalibrationLogTime = 0f;
+            hostStateDirty = false;
+            nextHostFallbackSyncTime = 0f;
             nextContinuousTickTime = 0f;
             nextAckTime = 0f;
             lastAuthoritativeReceiveTime = 0f;
@@ -346,8 +468,9 @@ namespace Bpf.Networking
                     continue; // 未激活/无状态模块不占用快照与版本。
                 }
 
+                string normalized = BpfCollabJson.NormalizeState(state);
                 if (hasExisting &&
-                    string.Equals(existing.stateJson ?? string.Empty, state, StringComparison.Ordinal))
+                    string.Equals(existing.stateJson ?? string.Empty, normalized, StringComparison.Ordinal))
                 {
                     continue;
                 }
@@ -357,7 +480,7 @@ namespace Bpf.Networking
                 {
                     nodeName = module.NodeName ?? string.Empty,
                     moduleKey = module.ModuleKey,
-                    stateJson = state,
+                    stateJson = normalized,
                 });
             }
 
@@ -366,6 +489,7 @@ namespace Bpf.Networking
                 return false;
             }
 
+            hostStateDirty = false;
             authority.BumpStateVersion();
             if (topicChanged)
             {
@@ -383,8 +507,7 @@ namespace Bpf.Networking
             for (int i = 0; i < changedModules.Count; i++)
             {
                 BpfModuleStateRecord record = changedModules[i];
-                BroadcastModuleState(record.nodeName, record.moduleKey,
-                    string.IsNullOrEmpty(record.stateJson) ? "{}" : record.stateJson);
+                BroadcastModuleState(record.nodeName, record.moduleKey, record.stateJson);
             }
 
             BroadcastStateCommit(false, string.Empty, ulong.MaxValue);
@@ -411,6 +534,8 @@ namespace Bpf.Networking
             idByKey.Clear();
             nextHeartbeatTime = 0f;
             nextContinuousTickTime = Time.unscaledTime;
+            hostStateDirty = false;
+            nextHostFallbackSyncTime = 0f;
             EnsureConnectedClients(Time.unscaledTime);
             EnsureHostContextCaptured();
             SyncHostStateIfNeeded();
@@ -615,10 +740,8 @@ namespace Bpf.Networking
         private ulong ComputeHostStateHash()
         {
             List<BpfModuleStateRecord> records = authority.SnapshotModuleStates();
-            List<KeyValuePair<string, ulong>> claims =
-                new List<KeyValuePair<string, ulong>>(authority.Claims.All);
-            return BpfSyncHash.Compute(authority.StateVersion, authority.TopicSnapshot, records,
-                claims, BpfObjectStateRegistry.Snapshot());
+            return BpfSyncHash.ComputeNormalized(authority.StateVersion, authority.TopicSnapshot,
+                records, BpfObjectStateRegistry.Snapshot());
         }
 
         public BpfTopicSnapshot CaptureTopicSnapshot()
@@ -684,18 +807,19 @@ namespace Bpf.Networking
                     continue;
                 }
 
+                string normalized = BpfCollabJson.NormalizeState(state);
                 if (hasExisting &&
-                    string.Equals(existing.stateJson ?? string.Empty, state, StringComparison.Ordinal))
+                    string.Equals(existing.stateJson ?? string.Empty, normalized, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                authority.SyncModuleState(module.NodeName, module.ModuleKey, state, false);
+                authority.SyncModuleState(module.NodeName, module.ModuleKey, normalized, false);
                 changed.Add(new BpfModuleStateRecord
                 {
                     nodeName = module.NodeName,
                     moduleKey = module.ModuleKey,
-                    stateJson = state,
+                    stateJson = normalized,
                 });
             }
 
@@ -707,10 +831,11 @@ namespace Bpf.Networking
             for (int i = 0; i < changed.Count; i++)
             {
                 BroadcastModuleState(changed[i].nodeName, changed[i].moduleKey,
-                    string.IsNullOrEmpty(changed[i].stateJson) ? "{}" : changed[i].stateJson);
+                    changed[i].stateJson);
             }
 
             BroadcastStateCommit(false, string.Empty, ulong.MaxValue);
+            hostStateDirty = false;
         }
 
         // ------------------------------------------------------------ Host 请求处理
@@ -896,7 +1021,7 @@ namespace Bpf.Networking
                 return;
             }
 
-            string state = stateJson ?? string.Empty;
+            string state = BpfCollabJson.NormalizeState(stateJson);
             List<string> chunks = BpfSnapshotChunker.Split(state);
             string snapshotId = string.Empty;
             if (chunks.Count > 1)
@@ -1073,6 +1198,11 @@ namespace Bpf.Networking
             SendObjectSnapshotSectionsTo(clientId, snapshotId, version, BpfObjectStateRegistry.Snapshot());
             SendInteractiveSnapshotSectionsTo(clientId, snapshotId, version);
             SendCommitToClient(clientId, true, snapshotId, version, hash);
+            if (BpfSessionAVSync.Instance != null)
+            {
+                BpfSessionAVSync.Instance.SendCurrentVideoStateTo(clientId);
+            }
+
             hostSyncTracker.TrackSnapshot(clientId, version, Time.unscaledTime);
             BpfNetLog.Info(LogTag, "snapshot_sent",
                 "client=" + clientId + " v" + version + " id=" + snapshotId);
@@ -1100,7 +1230,7 @@ namespace Bpf.Networking
                 }
 
                 map[BpfCollaborationAuthority.ModuleStateKey(record.nodeName, record.moduleKey)] =
-                    record.stateJson ?? string.Empty;
+                    BpfCollabJson.NormalizeState(record.stateJson);
             }
 
             string serializedMap = BpfCollabJson.Serialize(map);
@@ -1521,6 +1651,12 @@ namespace Bpf.Networking
 
         private void ApplyLiveModuleState(string nodeName, string moduleKey, string stateJson, int version)
         {
+            if (!string.IsNullOrEmpty(moduleKey))
+            {
+                pendingModuleRetries.Remove(
+                    BpfCollaborationAuthority.ModuleStateKey(nodeName, moduleKey));
+            }
+
             if (!ApplyRemoteModuleState(nodeName, moduleKey, stateJson, version, false))
             {
                 byte reason = lastSnapshotRequestReason != BpfSnapshotRequestReason.Initial
@@ -1545,6 +1681,7 @@ namespace Bpf.Networking
             hasSnapshotCommit = false;
             stagedSnapshotCommit = default;
             nextSnapshotApplyTime = 0f;
+            snapshotApplyFailureCount = 0;
         }
 
         public void HandleSnapshotManifestPayload(BpfSnapshotManifestPayload payload)
@@ -1567,6 +1704,8 @@ namespace Bpf.Networking
             }
 
             ClearSnapshotStage();
+            pendingModuleRetries.Clear();
+            nextPendingModuleRetryTime = 0f;
             if (!snapshotBuffer.Begin(snapshotId, payload.epoch, payload.stateVersion, payload.stateHash,
                 payload.sectionMask))
             {
@@ -1743,9 +1882,49 @@ namespace Bpf.Networking
         private ulong ComputeClientStateHash(int version)
         {
             List<BpfModuleStateRecord> records = BuildModuleRecordsFromCache(lastModuleStates);
-            return BpfSyncHash.Compute(version, remoteTopicSnapshot, records,
-                new List<KeyValuePair<string, ulong>>(localClaims.All),
-                BpfObjectStateRegistry.Snapshot());
+            return BpfSyncHash.ComputeNormalized(version, remoteTopicSnapshot, records,
+                BuildClientHashObjects());
+        }
+
+        private List<BpfObjectState> BuildClientHashObjects()
+        {
+            Dictionary<string, BpfObjectState> byKey =
+                new Dictionary<string, BpfObjectState>(StringComparer.Ordinal);
+            List<BpfObjectState> states = BpfObjectStateRegistry.Snapshot();
+            for (int i = 0; i < states.Count; i++)
+            {
+                byKey[states[i].id.ToString()] = states[i];
+            }
+
+            foreach (KeyValuePair<string, ulong> claim in localClaims.All)
+            {
+                if (claim.Value == 0 || string.IsNullOrEmpty(claim.Key))
+                {
+                    continue;
+                }
+
+                BpfObjectState state;
+                if (byKey.TryGetValue(claim.Key, out state))
+                {
+                    state.used = true;
+                    state.ownerClientId = claim.Value;
+                    byKey[claim.Key] = state;
+                    continue;
+                }
+
+                BpfInteractiveObject obj = FindInteractiveObjectByKey(claim.Key);
+                if (obj != null)
+                {
+                    byKey[claim.Key] = new BpfObjectState
+                    {
+                        id = obj.ObjectId,
+                        used = true,
+                        ownerClientId = claim.Value,
+                    };
+                }
+            }
+
+            return new List<BpfObjectState>(byKey.Values);
         }
 
         private static List<BpfModuleStateRecord> BuildModuleRecordsFromCache(
@@ -1781,73 +1960,46 @@ namespace Bpf.Networking
             List<BpfInteractiveSnapshotItem> interactive)
         {
             List<BpfModuleStateRecord> records = BuildModuleRecordsFromCache(modules);
-            List<BpfObjectState> hashObjects = new List<BpfObjectState>(objects);
-            Dictionary<BpfObjectId, int> indices = new Dictionary<BpfObjectId, int>();
-            for (int i = 0; i < hashObjects.Count; i++)
+            Dictionary<BpfObjectId, BpfObjectState> merged =
+                new Dictionary<BpfObjectId, BpfObjectState>();
+            if (objects != null)
             {
-                indices[hashObjects[i].id] = i;
+                for (int i = 0; i < objects.Count; i++)
+                {
+                    BpfObjectState state = objects[i];
+                    merged[state.id] = state;
+                }
             }
 
-            for (int i = 0; i < interactive.Count; i++)
+            if (interactive != null)
             {
-                BpfInteractiveSnapshotItem item = interactive[i];
-                BpfObjectState state;
-                if (!indices.ContainsKey(item.id))
+                for (int i = 0; i < interactive.Count; i++)
                 {
-                    state = new BpfObjectState
+                    BpfInteractiveSnapshotItem item = interactive[i];
+                    BpfObjectState state;
+                    if (!merged.TryGetValue(item.id, out state))
                     {
-                        id = item.id,
-                        used = item.held,
-                        ownerClientId = item.held ? item.ownerClientId : 0,
-                    };
-                    hashObjects.Add(state);
-                    indices[item.id] = hashObjects.Count - 1;
-                }
-                else
-                {
-                    state = hashObjects[indices[item.id]];
-                    state.used = item.held || state.used;
+                        state = new BpfObjectState
+                        {
+                            id = item.id,
+                            used = item.held,
+                            ownerClientId = item.held ? item.ownerClientId : 0,
+                        };
+                        merged[item.id] = state;
+                        continue;
+                    }
+
                     if (item.held)
                     {
+                        state.used = true;
                         state.ownerClientId = item.ownerClientId;
-                    }
-
-                    hashObjects[indices[item.id]] = state;
-                }
-            }
-
-            List<KeyValuePair<string, ulong>> claims = new List<KeyValuePair<string, ulong>>();
-            for (int i = 0; i < hashObjects.Count; i++)
-            {
-                if (hashObjects[i].used && hashObjects[i].ownerClientId != 0)
-                {
-                    claims.Add(new KeyValuePair<string, ulong>(hashObjects[i].id.ToString(),
-                        hashObjects[i].ownerClientId));
-                }
-            }
-
-            for (int i = 0; i < interactive.Count; i++)
-            {
-                BpfInteractiveSnapshotItem item = interactive[i];
-                string key = item.id.ToString();
-                bool exists = false;
-                for (int j = 0; j < claims.Count; j++)
-                {
-                    if (claims[j].Key == key)
-                    {
-                        exists = true;
-                        break;
+                        merged[item.id] = state;
                     }
                 }
-
-                if (!exists && item.held && item.ownerClientId != 0)
-                {
-                    claims.Add(new KeyValuePair<string, ulong>(key, item.ownerClientId));
-                }
             }
 
-            return BpfSyncHash.Compute(topic.stateVersion, BpfTopicSnapshot.FromPayload(topic),
-                records, claims, hashObjects);
+            return BpfSyncHash.ComputeNormalized(topic.stateVersion, BpfTopicSnapshot.FromPayload(topic),
+                records, new List<BpfObjectState>(merged.Values));
         }
 
         private void TryApplyStagedSnapshot()
@@ -1926,37 +2078,11 @@ namespace Bpf.Networking
         {
             if (!TryApplyRemoteTopicPayload(stagedSnapshotTopic, false, false, commit.stateVersion))
             {
+                snapshotApplyFailureCount++;
                 return false;
             }
 
-            List<string> keys = new List<string>(stagedSnapshotModules.Keys);
-            keys.Sort(StringComparer.Ordinal);
-            Dictionary<string, string> nextStates = new Dictionary<string, string>(StringComparer.Ordinal);
-            for (int i = 0; i < keys.Count; i++)
-            {
-                string key = keys[i];
-                int separator = key.IndexOf('|');
-                if (separator <= 0)
-                {
-                    continue;
-                }
-
-                string nodeName = key.Substring(0, separator);
-                string moduleKey = key.Substring(separator + 1);
-                string stateJson = stagedSnapshotModules[key] ?? string.Empty;
-                if (!ApplyRemoteModuleState(nodeName, moduleKey, stateJson, commit.stateVersion, true))
-                {
-                    return false;
-                }
-
-                nextStates[key] = stateJson;
-            }
-
-            lastModuleStates.Clear();
-            foreach (KeyValuePair<string, string> pair in nextStates)
-            {
-                lastModuleStates[pair.Key] = pair.Value;
-            }
+            BpfInteractiveRegistry.RescanActiveSceneObjects();
 
             BpfObjectStateRegistry.ApplySnapshot(objects);
             localClaims.Clear();
@@ -1973,11 +2099,7 @@ namespace Bpf.Networking
                 new List<BpfRackAssemblyEntityPayload>(stagedSnapshotRacks.Values);
             BpfRackAssemblyNetwork.ApplySnapshotEntities(racks);
 
-            if (!BpfInteractiveRegistry.ApplySnapshotItems(interactive))
-            {
-                return false;
-            }
-
+            BpfInteractiveRegistry.ApplySnapshotItems(interactive);
             for (int i = 0; i < interactive.Count; i++)
             {
                 BpfInteractiveSnapshotItem item = interactive[i];
@@ -1987,6 +2109,11 @@ namespace Bpf.Networking
                 if (item.held && item.ownerClientId != 0)
                 {
                     localClaims.SetOwner(key, item.ownerClientId);
+                    BpfObjectState existing;
+                    int value = BpfObjectStateRegistry.TryGet(item.id, out existing)
+                        ? existing.value
+                        : 0;
+                    BpfObjectStateRegistry.Set(item.id, true, item.ownerClientId, value);
                 }
                 else
                 {
@@ -1994,12 +2121,131 @@ namespace Bpf.Networking
                 }
             }
 
+            List<string> keys = new List<string>(stagedSnapshotModules.Keys);
+            keys.Sort(StringComparer.Ordinal);
+            Dictionary<string, string> nextStates = new Dictionary<string, string>(StringComparer.Ordinal);
+            List<PendingModuleRetry> failedActive = new List<PendingModuleRetry>();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string key = keys[i];
+                int separator = key.IndexOf('|');
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                string nodeName = key.Substring(0, separator);
+                string moduleKey = key.Substring(separator + 1);
+                string stateJson = BpfCollabJson.NormalizeState(stagedSnapshotModules[key]);
+                bool applied = ApplyRemoteModuleState(nodeName, moduleKey, stateJson,
+                    commit.stateVersion, true);
+                if (!applied)
+                {
+                    bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), nodeName,
+                        StringComparison.Ordinal);
+                    if (activeNode)
+                    {
+                        failedActive.Add(new PendingModuleRetry
+                        {
+                            nodeName = nodeName,
+                            moduleKey = moduleKey,
+                            stateJson = stateJson,
+                            stateVersion = commit.stateVersion,
+                        });
+                        BpfNetLog.Warning(LogTag, "snapshot_module_failed",
+                            "node=" + nodeName + " module=" + moduleKey
+                            + " v=" + commit.stateVersion + " attempt=" + snapshotApplyFailureCount);
+                    }
+                    else
+                    {
+                        BpfNetLog.Info(LogTag, "snapshot_module_ignored",
+                            "非活动节点模块应用失败，已跳过：node=" + nodeName
+                            + " module=" + moduleKey + " v=" + commit.stateVersion);
+                    }
+                }
+
+                nextStates[key] = stateJson;
+            }
+
+            lastModuleStates.Clear();
+            foreach (KeyValuePair<string, string> pair in nextStates)
+            {
+                lastModuleStates[pair.Key] = pair.Value;
+            }
+
+            if (failedActive.Count > 0)
+            {
+                snapshotApplyFailureCount++;
+                if (snapshotApplyFailureCount <= 5)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < failedActive.Count; i++)
+                {
+                    PendingModuleRetry retry = failedActive[i];
+                    string retryKey = BpfCollaborationAuthority.ModuleStateKey(
+                        retry.nodeName, retry.moduleKey);
+                    pendingModuleRetries[retryKey] = retry;
+                    int appliedVersion;
+                    appliedModuleVersions.TryGetValue(retryKey, out appliedVersion);
+                    appliedModuleVersions[retryKey] = Mathf.Max(commit.stateVersion, appliedVersion);
+                }
+
+                BpfNetLog.Warning(LogTag, "snapshot_degraded",
+                    "快照连续失败超过 5 次，已降级就绪并保留 " + failedActive.Count
+                    + " 个活动模块后台重试 v" + commit.stateVersion);
+                return true;
+            }
+
+            snapshotApplyFailureCount = 0;
+            pendingModuleRetries.Clear();
             return true;
+        }
+
+        private void TickPendingModuleRetries()
+        {
+            if (pendingModuleRetries.Count == 0)
+            {
+                return;
+            }
+
+            float now = Time.unscaledTime;
+            if (now < nextPendingModuleRetryTime)
+            {
+                return;
+            }
+
+            nextPendingModuleRetryTime = now + 1f;
+            List<string> keys = new List<string>(pendingModuleRetries.Keys);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string key = keys[i];
+                PendingModuleRetry retry;
+                if (!pendingModuleRetries.TryGetValue(key, out retry))
+                {
+                    continue;
+                }
+
+                if (ApplyRemoteModuleState(retry.nodeName, retry.moduleKey, retry.stateJson,
+                        retry.stateVersion, true))
+                {
+                    pendingModuleRetries.Remove(key);
+                    BpfNetLog.Info(LogTag, "snapshot_module_retry_applied",
+                        "失败模块重试成功：node=" + retry.nodeName + " module=" + retry.moduleKey);
+                }
+                else
+                {
+                    retry.lastAttemptTime = now;
+                }
+            }
         }
 
         private void FailSnapshot(byte reason, string detail)
         {
-            BpfNetLog.Warning(LogTag, "snapshot_failed", "reason=" + reason + " " + detail);
+            BpfNetLog.Warning(LogTag, "snapshot_failed",
+                "reason=" + reason + " snapshot=" + snapshotBuffer.SnapshotId
+                + " v=" + snapshotBuffer.StateVersion + " " + detail);
             ClearSnapshotStage();
             RequestSnapshotNow(reason);
         }
@@ -2490,17 +2736,19 @@ namespace Bpf.Networking
 
             // 同版本重复广播仍应用，保证幂等校正（视觉/输入值可能曾丢失）。
 
+            string normalizedState = BpfCollabJson.NormalizeState(stateJson);
             bool previous = BpfStepAuthority.IsRemoteApplying;
             BpfStepAuthority.SetRemoteApplying(true);
             try
             {
-                if (!module.ApplyRemoteState(stateJson ?? string.Empty, stateVersion))
+                if (!module.ApplyRemoteState(normalizedState, stateVersion))
                 {
                     return false;
                 }
 
-                lastModuleStates[key] = stateJson ?? string.Empty;
+                lastModuleStates[key] = normalizedState;
                 appliedModuleVersions[key] = Mathf.Max(stateVersion, appliedVersion);
+                pendingModuleRetries.Remove(key);
                 return true;
             }
             catch (Exception e)
@@ -2611,6 +2859,11 @@ namespace Bpf.Networking
 
                 string key = obj.ObjectId.ToString();
                 idByKey[key] = obj.ObjectId;
+                if (!obj.isActiveAndEnabled)
+                {
+                    continue;
+                }
+
                 if (continuousTable.IsLocked(key))
                 {
                     continue;

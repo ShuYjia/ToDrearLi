@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Networking;
 using Bpf.Diagnostics;
+using Bpf.Networking;
 
 /// <summary>
 /// Identity of one step narration slot. Two events carrying the same key refer
@@ -133,6 +134,11 @@ public class TexCore_AudioManager : MonoBehaviour
 
     public void PlayBGM(string audioName)
     {
+        if (BpfSessionAVSync.TryForwardClientAction("bgm", audioName, 0))
+        {
+            return;
+        }
+
         AvPlayInterceptor?.Invoke("bgm", audioName, 0);
 
         bgmSource.enabled = true;
@@ -210,6 +216,11 @@ public class TexCore_AudioManager : MonoBehaviour
     /// </summary>
     public void StopStepVoice()
     {
+        if (BpfSessionAVSync.TryForwardClientAction("stepvoicestop", string.Empty, 0))
+        {
+            return;
+        }
+
         AvPlayInterceptor?.Invoke("stepvoicestop", string.Empty, 0);
 
         if (stepVoiceSource == null)
@@ -248,6 +259,11 @@ public class TexCore_AudioManager : MonoBehaviour
 
     public void PlayAudio(string audioName)
     {
+        if (BpfSessionAVSync.TryForwardClientAction("audio", audioName, 0))
+        {
+            return;
+        }
+
         AvPlayInterceptor?.Invoke("audio", audioName, 0);
 
         audioSource.enabled = true;

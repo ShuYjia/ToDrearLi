@@ -95,6 +95,88 @@ namespace Bpf.Networking
             return Hash(sb.ToString());
         }
 
+        /// <summary>
+        /// 协议 v6 运行时统一哈希：stateVersion + 题目 + 规范化模块状态 + 规范化占用对象。
+        /// 占用信息只从对象状态（used/ownerClientId）派生，不再单独混入 claims。
+        /// </summary>
+        public static ulong ComputeNormalized(int stateVersion, BpfTopicSnapshot topic,
+            IList<BpfModuleStateRecord> modules, IEnumerable<BpfObjectState> objectStates)
+        {
+            StringBuilder sb = new StringBuilder(512);
+            sb.Append(stateVersion.ToString(CultureInfo.InvariantCulture));
+            AppendField(sb, topic.nodeName ?? string.Empty);
+            AppendField(sb, topic.topicName ?? string.Empty);
+            sb.Append(topic.stepIndex.ToString(CultureInfo.InvariantCulture)).Append('|');
+            sb.Append(topic.haveScore.ToString(CultureInfo.InvariantCulture)).Append('|');
+            sb.Append(topic.errorNum.ToString(CultureInfo.InvariantCulture)).Append('|');
+            sb.Append(topic.isSubmit ? '1' : '0').Append('|');
+            AppendField(sb, topic.selection ?? string.Empty);
+            AppendField(sb, topic.formValues ?? string.Empty);
+            AppendField(sb, topic.specialState ?? string.Empty);
+
+            List<BpfModuleStateRecord> sortedModules = new List<BpfModuleStateRecord>();
+            if (modules != null)
+            {
+                for (int i = 0; i < modules.Count; i++)
+                {
+                    sortedModules.Add(modules[i]);
+                }
+            }
+
+            sortedModules.Sort((a, b) => string.CompareOrdinal(
+                BpfCollaborationAuthority.ModuleStateKey(a.nodeName, a.moduleKey),
+                BpfCollaborationAuthority.ModuleStateKey(b.nodeName, b.moduleKey)));
+            sb.Append("m|");
+            for (int i = 0; i < sortedModules.Count; i++)
+            {
+                BpfModuleStateRecord record = sortedModules[i];
+                AppendField(sb, BpfCollaborationAuthority.ModuleStateKey(record.nodeName, record.moduleKey));
+                AppendField(sb, BpfCollabJson.NormalizeState(record.stateJson));
+            }
+
+            Dictionary<string, BpfObjectState> merged = new Dictionary<string, BpfObjectState>(StringComparer.Ordinal);
+            if (objectStates != null)
+            {
+                foreach (BpfObjectState state in objectStates)
+                {
+                    string key = state.id.ToString();
+                    BpfObjectState current;
+                    if (merged.TryGetValue(key, out current))
+                    {
+                        current.used = current.used || state.used;
+                        if (current.ownerClientId == 0)
+                        {
+                            current.ownerClientId = state.ownerClientId;
+                        }
+
+                        merged[key] = current;
+                    }
+                    else
+                    {
+                        merged[key] = state;
+                    }
+                }
+            }
+
+            List<string> keys = new List<string>(merged.Keys);
+            keys.Sort(StringComparer.Ordinal);
+            sb.Append("o|");
+            for (int i = 0; i < keys.Count; i++)
+            {
+                BpfObjectState state = merged[keys[i]];
+                if (!state.used)
+                {
+                    continue;
+                }
+
+                AppendField(sb, keys[i]);
+                sb.Append('1').Append('|');
+                sb.Append(state.ownerClientId.ToString(CultureInfo.InvariantCulture)).Append('|');
+            }
+
+            return Hash(sb.ToString());
+        }
+
         public static ulong Hash(string canonical)
         {
             ulong hash = FnvOffset;

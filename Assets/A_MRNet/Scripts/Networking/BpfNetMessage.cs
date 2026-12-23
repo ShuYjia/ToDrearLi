@@ -49,6 +49,9 @@ namespace Bpf.Networking
         /// <summary>音视频事件同步广播（Host -> 所有人，携带网络起始时间）。</summary>
         public const string AvEvent = "bpf/av_event";
 
+        /// <summary>协议 v6：Client 音视频操作请求（Client -> Host，Host 执行并广播 AvEvent）。</summary>
+        public const string AvActionRequest = "bpf/av_action_request";
+
         /// <summary>
         /// 阶段 3 业务桥接消息：
         ///   InteractionRequest  Client -> Host：业务点击/交互占用请求（Host 裁决执行）；
@@ -840,6 +843,25 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref startServerTime);
             serializer.SerializeValue(ref state);
             serializer.SerializeValue(ref kind);
+            serializer.SerializeValue(ref argument);
+            serializer.SerializeValue(ref assetName);
+        }
+    }
+
+    /// <summary>Client 音视频操作请求（Client -> Host）。kind 编码与 BpfAvEventPayload 一致。</summary>
+    public struct BpfAvActionRequestPayload : INetworkSerializable
+    {
+        public ulong clientId;
+        public byte kind;
+        public byte state;
+        public double argument;
+        public FixedString64Bytes assetName;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref clientId);
+            serializer.SerializeValue(ref kind);
+            serializer.SerializeValue(ref state);
             serializer.SerializeValue(ref argument);
             serializer.SerializeValue(ref assetName);
         }

@@ -20,6 +20,9 @@ namespace Bpf.Networking
         private TexCore_M02ServerInstallBootstrap bootstrap;
         private TexCore_M02InputValidationStep[] inputSteps = new TexCore_M02InputValidationStep[0];
         private TexCore_M02IpConfigurationStep ipStep;
+        private string pendingRemoteStateJson = string.Empty;
+        private int pendingRemoteStateVersion;
+        private bool warnedMissingRemoteBootstrap;
 
         private void OnEnable()
         {
@@ -33,6 +36,27 @@ namespace Bpf.Networking
 
         private void Update()
         {
+            if (!string.IsNullOrEmpty(pendingRemoteStateJson))
+            {
+                EnsureReferences();
+                if (bootstrap != null && bootstrap.HasCompleteBindings)
+                {
+                    string pendingJson = pendingRemoteStateJson;
+                    int pendingVersion = pendingRemoteStateVersion;
+                    pendingRemoteStateJson = string.Empty;
+                    bool previousRemoteApplying = BpfStepAuthority.IsRemoteApplying;
+                    BpfStepAuthority.SetRemoteApplying(true);
+                    try
+                    {
+                        ApplyRemoteStateInternal(pendingJson, pendingVersion);
+                    }
+                    finally
+                    {
+                        BpfStepAuthority.SetRemoteApplying(previousRemoteApplying);
+                    }
+                }
+            }
+
             if (!BpfCollaborationRequestApi.IsPlayingClient() || BpfStepAuthority.IsRemoteApplying)
             {
                 return;
@@ -77,7 +101,20 @@ namespace Bpf.Networking
                 }
             }
 
-            if (inputSteps.Length == 0 || (inputSteps.Length > 0 && inputSteps[0] == null))
+            bool inputReferencesValid = inputSteps != null && inputSteps.Length > 0;
+            if (inputReferencesValid)
+            {
+                for (int i = 0; i < inputSteps.Length; i++)
+                {
+                    if (inputSteps[i] == null)
+                    {
+                        inputReferencesValid = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!inputReferencesValid)
             {
                 TexCore_M02InputValidationStep[] foundInputs =
                     FindObjectsOfType<TexCore_M02InputValidationStep>(true);
@@ -86,6 +123,10 @@ namespace Bpf.Networking
                     inputSteps = foundInputs;
                     Array.Sort(inputSteps, (a, b) => string.CompareOrdinal(
                         a != null ? a.name : string.Empty, b != null ? b.name : string.Empty));
+                }
+                else
+                {
+                    inputSteps = new TexCore_M02InputValidationStep[0];
                 }
             }
 
@@ -289,10 +330,15 @@ namespace Bpf.Networking
         public string CaptureState()
         {
             EnsureReferences();
+            if (bootstrap == null)
+            {
+                return string.Empty;
+            }
+
             Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);
             map["trainingActive"] = "False";
-            map["ipPage"] = bootstrap != null ? bootstrap.IpPageIndex.ToString() : "0";
-            map["usbSummoned"] = bootstrap != null && bootstrap.IsUsbSummoned ? "True" : "False";
+            map["ipPage"] = bootstrap.IpPageIndex.ToString();
+            map["usbSummoned"] = bootstrap.IsUsbSummoned ? "True" : "False";
 
             if (ipStep != null)
             {
@@ -334,48 +380,83 @@ namespace Bpf.Networking
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson ?? string.Empty);
             if (map.Count == 0)
             {
+                pendingRemoteStateJson = string.Empty;
                 return true;
             }
 
             if (bootstrap == null)
             {
+                if (!IsActiveM02Node())
+                {
+                    if (!warnedMissingRemoteBootstrap)
+                    {
+                        warnedMissingRemoteBootstrap = true;
+                        BpfNetLog.Warning("Bpf|M02Sync", "m02_bootstrap_missing_ignored",
+                            "M02 不是当前活动节点且 bootstrap 未安装，忽略远端 M02 状态");
+                    }
+
+                    return true;
+                }
+
                 return false;
             }
 
+            if (!bootstrap.HasCompleteBindings)
+            {
+                pendingRemoteStateJson = stateJson ?? string.Empty;
+                pendingRemoteStateVersion = stateVersion;
+                return true;
+            }
+
+            pendingRemoteStateJson = string.Empty;
+            return ApplyRemoteStateInternal(stateJson, stateVersion);
+        }
+
+        private bool ApplyRemoteStateInternal(string stateJson, int stateVersion)
+        {
+            EnsureReferences();
+            Dictionary<string, string> map = BpfCollabJson.Parse(stateJson ?? string.Empty);
+            if (map.Count == 0 || bootstrap == null)
+            {
+                return true;
+            }
+
+            bool activeNode = IsActiveM02Node();
             bool hasIpForm = map.ContainsKey("ip.form") || map.ContainsKey("ip.msg");
             if (hasIpForm && ipStep == null)
             {
+                if (!activeNode) return true;
+                pendingRemoteStateJson = stateJson ?? string.Empty;
+                pendingRemoteStateVersion = stateVersion;
                 return false;
             }
 
             if (inputSteps.Length == 0 && map.ContainsKey("in0.name"))
             {
+                if (!activeNode) return true;
+                pendingRemoteStateJson = stateJson ?? string.Empty;
+                pendingRemoteStateVersion = stateVersion;
                 return false;
             }
 
-            int ipPage = BpfCollabJson.GetInt(stateJson, "ipPage", 0);
-            if (bootstrap != null)
-            {
-                if (bootstrap.HasCompleteBindings)
-                {
-                    bootstrap.ApplyIpPageIndexFromCollaboration(ipPage);
-                }
+            int ipPage = BpfCollabJson.GetInt(map, "ipPage", 0);
+            bootstrap.ApplyIpPageIndexFromCollaboration(ipPage);
 
-                if (BpfCollabJson.GetBool(stateJson, "usbSummoned", false))
-                {
-                    bootstrap.ApplyUsbSummonedFromCollaboration(true);
-                }
+            if (map.ContainsKey("usbSummoned"))
+            {
+                bootstrap.ApplyUsbSummonedFromCollaboration(
+                    BpfCollabJson.GetBool(map, "usbSummoned", false));
             }
 
             if (ipStep != null)
             {
-                string form = BpfCollabJson.Get(stateJson, "ip.form", string.Empty);
+                string form = BpfCollabJson.Get(map, "ip.form", string.Empty);
                 if (!string.IsNullOrEmpty(form))
                 {
                     ipStep.ApplyFormValues(form);
                 }
 
-                ipStep.ApplyRemoteValidationMessage(BpfCollabJson.Get(stateJson, "ip.msg", string.Empty));
+                ipStep.ApplyRemoteValidationMessage(BpfCollabJson.Get(map, "ip.msg", string.Empty));
                 ipStep.ClearPendingFormSync();
             }
 
@@ -404,6 +485,12 @@ namespace Bpf.Networking
             return true;
         }
 
+        private static bool IsActiveM02Node()
+        {
+            return string.Equals(BpfStepAuthority.ActiveNodeName(), BpfCollaborationScope.M02,
+                StringComparison.Ordinal);
+        }
+
         private static void ApplyInputStepState(TexCore_M02InputValidationStep step,
             string stateJson, string prefix)
         {
@@ -422,6 +509,9 @@ namespace Bpf.Networking
             bootstrap = null;
             ipStep = null;
             inputSteps = new TexCore_M02InputValidationStep[0];
+            pendingRemoteStateJson = string.Empty;
+            pendingRemoteStateVersion = 0;
+            warnedMissingRemoteBootstrap = false;
             BpfM02InputResetDirtyFlags();
         }
 

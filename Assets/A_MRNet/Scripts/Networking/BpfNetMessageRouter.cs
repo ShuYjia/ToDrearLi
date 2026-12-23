@@ -76,6 +76,8 @@ namespace Bpf.Networking
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.AvEvent, BpfSessionAVSync.HandleAvEvent);
             messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.AvActionRequest, BpfSessionAVSync.HandleAvActionRequest);
+            messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.RackSpawnRequest, BpfRackAssemblyNetwork.HandleSpawnRequest);
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.RackSpawn, BpfRackAssemblyNetwork.HandleSpawn);

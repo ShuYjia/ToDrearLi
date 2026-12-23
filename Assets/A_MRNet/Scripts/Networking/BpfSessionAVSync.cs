@@ -56,6 +56,23 @@ namespace Bpf.Networking
 
         private int eventCounter;
         private readonly List<PendingAvEvent> pending = new List<PendingAvEvent>();
+        private bool applyingRemote;
+        private bool executingAuthoritative;
+        private bool hasLastAvState;
+        private byte lastAvKind;
+        private byte lastAvState;
+        private string lastAvAsset = string.Empty;
+        private double lastAvArgument;
+        private int videoPlaybackState;
+        private string currentVideoAsset = string.Empty;
+
+        private struct SeenAvEvent
+        {
+            public int EventId;
+            public double StartServerTime;
+        }
+
+        private readonly List<SeenAvEvent> seenEvents = new List<SeenAvEvent>();
 
         private struct PendingAvEvent
         {
@@ -93,6 +110,7 @@ namespace Bpf.Networking
             }
 
             pending.Clear();
+            seenEvents.Clear();
 
             if (Instance == this)
             {
@@ -116,13 +134,17 @@ namespace Bpf.Networking
             }
 
             double now = manager.LocalTime.Time;
-            for (int i = pending.Count - 1; i >= 0; i--)
+            for (int i = 0; i < pending.Count;)
             {
                 if (now >= pending[i].FireLocalTime)
                 {
                     PendingAvEvent e = pending[i];
                     pending.RemoveAt(i);
                     ExecuteLocal(e);
+                }
+                else
+                {
+                    i++;
                 }
             }
         }
@@ -131,11 +153,21 @@ namespace Bpf.Networking
 
         private void OnAudioPlay(string kind, string assetName, double argument)
         {
+            if (applyingRemote || executingAuthoritative)
+            {
+                return;
+            }
+
             Broadcast(kind, assetName, argument);
         }
 
         private void OnVideoPlay(string kind, string assetName, double argument)
         {
+            if (applyingRemote || executingAuthoritative)
+            {
+                return;
+            }
+
             Broadcast(kind, assetName, argument);
         }
 
@@ -147,7 +179,8 @@ namespace Bpf.Networking
 
             // 只有 Host 广播；Client 的本地播放（含执行远端事件）不透传。
             // 单机（未建房）时同样不广播，行为与改造前一致。
-            if (manager == null || !manager.IsListening || !manager.IsServer)
+            if (manager == null || !manager.IsListening || !manager.IsServer ||
+                executingAuthoritative)
             {
                 return;
             }
@@ -155,6 +188,8 @@ namespace Bpf.Networking
             byte kindCode;
             byte state;
             MapKind(kind, out kindCode, out state);
+            string normalizedAsset = assetName ?? string.Empty;
+            RecordHostState(kindCode, state, normalizedAsset, argument);
 
             BpfAvEventPayload payload = new BpfAvEventPayload
             {
@@ -163,7 +198,7 @@ namespace Bpf.Networking
                 state = state,
                 kind = kindCode,
                 argument = argument,
-                assetName = new FixedString64Bytes(assetName ?? string.Empty),
+                assetName = new FixedString64Bytes(normalizedAsset),
             };
 
             try
@@ -176,12 +211,273 @@ namespace Bpf.Networking
                 }
 
                 BpfNetLog.Info(LogTag, "event_broadcast",
-                    kind + "/" + (assetName ?? string.Empty) + " @" + payload.startServerTime.ToString("F2"));
+                    kind + "/" + normalizedAsset + " @" + payload.startServerTime.ToString("F2"));
                 EventsBroadcast++;
             }
             catch (System.Exception e)
             {
                 BpfNetLog.Warning(LogTag, "broadcast_failed", e.Message);
+            }
+        }
+
+        private void RecordHostState(byte kindCode, byte state, string assetName, double argument)
+        {
+            hasLastAvState = true;
+            lastAvKind = kindCode;
+            lastAvState = state;
+            lastAvAsset = assetName ?? string.Empty;
+            lastAvArgument = argument;
+
+            switch (kindCode)
+            {
+                case 4:
+                    currentVideoAsset = assetName ?? string.Empty;
+                    videoPlaybackState = 1;
+                    break;
+                case 5:
+                    videoPlaybackState = 2;
+                    break;
+                case 6:
+                    videoPlaybackState = 1;
+                    break;
+                case 7:
+                    videoPlaybackState = 0;
+                    currentVideoAsset = string.Empty;
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// Client 本地音视频操作转发：共享房间内非 Host 且非远端回放时，发送 AvActionRequest
+        /// 并返回 true，调用方立即 return，等 Host 执行后通过 AvEvent 广播回本端再实际执行。
+        /// </summary>
+        public static bool TryForwardClientAction(string kind, string assetName, double argument)
+        {
+            BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
+            NetworkManager manager = boot != null ? boot.NetworkManager : null;
+            if (manager == null || !manager.IsListening || manager.IsServer)
+            {
+                return false;
+            }
+
+            if (boot.RoomService == null || !boot.RoomService.IsInRoom)
+            {
+                return false;
+            }
+
+            if (Instance != null && (Instance.applyingRemote || Instance.executingAuthoritative))
+            {
+                return false;
+            }
+
+            if (!IsKnownKind(kind))
+            {
+                return false;
+            }
+
+            byte kindCode;
+            byte state;
+            MapKind(kind, out kindCode, out state);
+            BpfAvActionRequestPayload payload = new BpfAvActionRequestPayload
+            {
+                clientId = manager.LocalClientId,
+                kind = kindCode,
+                state = state,
+                argument = argument,
+                assetName = new FixedString64Bytes(assetName ?? string.Empty),
+            };
+
+            try
+            {
+                using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
+                {
+                    writer.WriteNetworkSerializable(payload);
+                    manager.CustomMessagingManager.SendNamedMessage(
+                        BpfNetMessage.AvActionRequest, NetworkManager.ServerClientId,
+                        writer, NetworkDelivery.Reliable);
+                }
+
+                BpfNetLog.Info(LogTag, "action_forwarded_to_host",
+                    kind + "/" + (assetName ?? string.Empty));
+                return true;
+            }
+            catch (System.Exception e)
+            {
+                BpfNetLog.Warning(LogTag, "action_forward_failed", e.Message);
+                return true;
+            }
+        }
+
+        private static bool IsKnownKind(string kind)
+        {
+            switch (kind)
+            {
+                case KindAudio:
+                case KindBgm:
+                case KindStepVoice:
+                case KindStepVoiceStop:
+                case KindVideo:
+                case KindVideoPause:
+                case KindVideoResume:
+                case KindVideoStop:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static string UnmapKind(byte kindCode)
+        {
+            switch (kindCode)
+            {
+                case 0: return KindAudio;
+                case 1: return KindBgm;
+                case 2: return KindStepVoice;
+                case 3: return KindStepVoiceStop;
+                case 4: return KindVideo;
+                case 5: return KindVideoPause;
+                case 6: return KindVideoResume;
+                case 7: return KindVideoStop;
+                default: return string.Empty;
+            }
+        }
+
+        /// <summary>Host 收到 Client 音视频操作请求：校验后在 Host 本机执行并广播一次。</summary>
+        public static void HandleAvActionRequest(ulong senderClientId, FastBufferReader reader)
+        {
+            reader.ReadNetworkSerializable(out BpfAvActionRequestPayload payload);
+            if (Instance == null)
+            {
+                return;
+            }
+
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : null;
+            if (manager == null || !manager.IsListening || !manager.IsServer)
+            {
+                return;
+            }
+
+            if (payload.kind > 7)
+            {
+                BpfNetLog.Warning(LogTag, "action_rejected",
+                    "未知 AV kind=" + payload.kind + " from=" + senderClientId);
+                return;
+            }
+
+            string kind = UnmapKind(payload.kind);
+            string assetName = payload.assetName.ToString();
+            double argument = payload.argument;
+            if ((payload.kind == 0 || payload.kind == 1 || payload.kind == 2 ||
+                 payload.kind == 4) && string.IsNullOrEmpty(assetName))
+            {
+                BpfNetLog.Warning(LogTag, "action_rejected",
+                    "缺少资产名 kind=" + payload.kind + " from=" + senderClientId);
+                return;
+            }
+
+            PendingAvEvent e = new PendingAvEvent
+            {
+                EventId = 0,
+                Kind = payload.kind,
+                State = payload.state,
+                AssetName = assetName,
+                Argument = argument,
+                FireLocalTime = 0,
+            };
+
+            Instance.executingAuthoritative = true;
+            try
+            {
+                Instance.ExecuteLocal(e);
+            }
+            finally
+            {
+                Instance.executingAuthoritative = false;
+            }
+
+            // ExecuteLocal 期间拦截器已被 executingAuthoritative 抑制，这里统一广播一次，
+            // 保证发起 Client 也通过 AvEvent 路径执行同一状态变化。
+            Instance.Broadcast(kind, assetName, argument);
+            BpfNetLog.Info(LogTag, "action_executed",
+                "from=" + senderClientId + " " + kind + "/" + assetName);
+        }
+
+        /// <summary>晚加入/重连快照提交后补发当前音视频状态（视频已停止时补发 videostop）。</summary>
+        public void SendCurrentVideoStateTo(ulong clientId)
+        {
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : null;
+            if (manager == null || !manager.IsListening || !manager.IsServer || !hasLastAvState)
+            {
+                return;
+            }
+
+            if (videoPlaybackState == 1 && !string.IsNullOrEmpty(currentVideoAsset))
+            {
+                SendAvEventToClient(clientId, 4, 0, currentVideoAsset, 0, 0);
+            }
+            else if (videoPlaybackState == 2)
+            {
+                if (!string.IsNullOrEmpty(currentVideoAsset))
+                {
+                    SendAvEventToClient(clientId, 4, 0, currentVideoAsset, 0, 0);
+                    SendAvEventToClient(clientId, 5, 1, string.Empty, 0, 0.25);
+                }
+                else
+                {
+                    SendAvEventToClient(clientId, 5, 1, string.Empty, 0, 0);
+                }
+            }
+            else if (lastAvKind == 7)
+            {
+                SendAvEventToClient(clientId, 7, 2, string.Empty, 0, 0);
+            }
+            else
+            {
+                SendAvEventToClient(clientId, lastAvKind, lastAvState, lastAvAsset, lastAvArgument, 0);
+            }
+
+            BpfNetLog.Info(LogTag, "late_join_state_sent",
+                "client=" + clientId + " videoState=" + videoPlaybackState
+                + " lastKind=" + lastAvKind + " asset=" + currentVideoAsset);
+        }
+
+        private void SendAvEventToClient(ulong clientId, byte kindCode, byte state,
+            string assetName, double argument, double extraDelay)
+        {
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : null;
+            if (manager == null || !manager.IsServer)
+            {
+                return;
+            }
+
+            BpfAvEventPayload payload = new BpfAvEventPayload
+            {
+                eventId = ++eventCounter,
+                startServerTime = manager.ServerTime.Time + leadTime + extraDelay,
+                state = state,
+                kind = kindCode,
+                argument = argument,
+                assetName = new FixedString64Bytes(assetName ?? string.Empty),
+            };
+
+            try
+            {
+                using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
+                {
+                    writer.WriteNetworkSerializable(payload);
+                    manager.CustomMessagingManager.SendNamedMessage(
+                        BpfNetMessage.AvEvent, clientId, writer, NetworkDelivery.Reliable);
+                }
+            }
+            catch (System.Exception e)
+            {
+                BpfNetLog.Warning(LogTag, "late_join_state_failed", e.Message);
             }
         }
 
@@ -228,6 +524,11 @@ namespace Bpf.Networking
                 return;
             }
 
+            if (Instance.HasSeenEvent(payload))
+            {
+                return;
+            }
+
             double delay = payload.startServerTime - manager.ServerTime.Time;
             double fireLocalTime = manager.LocalTime.Time + (delay > 0 ? delay : 0);
 
@@ -242,6 +543,30 @@ namespace Bpf.Networking
             };
 
             Instance.Enqueue(e);
+        }
+
+        private bool HasSeenEvent(BpfAvEventPayload payload)
+        {
+            for (int i = 0; i < seenEvents.Count; i++)
+            {
+                if (seenEvents[i].EventId == payload.eventId &&
+                    System.Math.Abs(seenEvents[i].StartServerTime - payload.startServerTime) < 0.0001)
+                {
+                    return true;
+                }
+            }
+
+            if (seenEvents.Count >= 64)
+            {
+                seenEvents.RemoveAt(0);
+            }
+
+            seenEvents.Add(new SeenAvEvent
+            {
+                EventId = payload.eventId,
+                StartServerTime = payload.startServerTime,
+            });
+            return false;
         }
 
         private void Enqueue(PendingAvEvent e)
@@ -260,34 +585,43 @@ namespace Bpf.Networking
             TexCore_AudioManager audio = TexCore_AudioManager.self;
             TexCore_VideoManager video = TexCore_VideoManager.self;
 
-            switch (e.Kind)
+            bool previousApplyingRemote = applyingRemote;
+            applyingRemote = true;
+            try
             {
-                case 0:
-                    if (audio != null) audio.PlayAudio(e.AssetName);
-                    break;
-                case 1:
-                    if (audio != null) audio.PlayBGM(e.AssetName);
-                    break;
-                case 2:
-                    PlayStepVoiceLocal(audio, e);
-                    break;
-                case 3:
-                    if (audio != null) audio.StopStepVoice();
-                    break;
-                case 4:
-                    if (video != null) video.Play(e.AssetName);
-                    break;
-                case 5:
-                    if (video != null) video.PauseDirect();
-                    break;
-                case 6:
-                    if (video != null) video.ResumeDirect();
-                    break;
-                case 7:
-                    if (video != null) video.Exit();
-                    break;
-                default:
-                    break;
+                switch (e.Kind)
+                {
+                    case 0:
+                        if (audio != null) audio.PlayAudio(e.AssetName);
+                        break;
+                    case 1:
+                        if (audio != null) audio.PlayBGM(e.AssetName);
+                        break;
+                    case 2:
+                        PlayStepVoiceLocal(audio, e);
+                        break;
+                    case 3:
+                        if (audio != null) audio.StopStepVoice();
+                        break;
+                    case 4:
+                        if (video != null) video.Play(e.AssetName);
+                        break;
+                    case 5:
+                        if (video != null) video.PauseDirect();
+                        break;
+                    case 6:
+                        if (video != null) video.ResumeDirect();
+                        break;
+                    case 7:
+                        if (video != null) video.Exit();
+                        break;
+                    default:
+                        break;
+                }
+            }
+            finally
+            {
+                applyingRemote = previousApplyingRemote;
             }
 
             BpfNetLog.Info(LogTag, "event_executed",

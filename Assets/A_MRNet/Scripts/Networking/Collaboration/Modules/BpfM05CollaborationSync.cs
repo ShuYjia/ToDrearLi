@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Bpf.Networking
 {
@@ -31,19 +32,31 @@ namespace Bpf.Networking
         }
 
         private bool referenceScanAttempted;
+        private int referenceSceneHandle = -1;
+        private bool wasActiveNode;
 
         private void EnsureReferences()
         {
-            if (referenceScanAttempted)
+            Scene activeScene = SceneManager.GetActiveScene();
+            bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                StringComparison.Ordinal);
+            bool missing = drawStep == null || qrStep == null;
+            bool mustRescan = !referenceScanAttempted ||
+                activeScene.handle != referenceSceneHandle ||
+                (activeNode && (missing || !wasActiveNode)) ||
+                (wasActiveNode && !activeNode && missing);
+            wasActiveNode = activeNode;
+            if (!mustRescan)
             {
                 return;
             }
 
             referenceScanAttempted = true;
+            referenceSceneHandle = activeScene.handle;
             TexCore_M05DrawStep[] drawSteps = FindObjectsOfType<TexCore_M05DrawStep>(true);
-            if (drawSteps.Length > 0) drawStep = drawSteps[0];
+            drawStep = drawSteps.Length > 0 ? drawSteps[0] : null;
             TexCore_M05QrPasteStep[] qrSteps = FindObjectsOfType<TexCore_M05QrPasteStep>(true);
-            if (qrSteps.Length > 0) qrStep = qrSteps[0];
+            qrStep = qrSteps.Length > 0 ? qrSteps[0] : null;
         }
 
         public bool TryHandleAuthorityRequest(in BpfRequestEnvelope request,
@@ -258,14 +271,13 @@ namespace Bpf.Networking
 
             string drawState = ExtractWithPrefix(map, "d.");
             string qrState = ExtractWithPrefix(map, "q.");
-            if (!string.IsNullOrEmpty(drawState) && drawStep == null)
+            bool missingDraw = !string.IsNullOrEmpty(drawState) && drawStep == null;
+            bool missingQr = !string.IsNullOrEmpty(qrState) && qrStep == null;
+            if (missingDraw || missingQr)
             {
-                return false;
-            }
-
-            if (!string.IsNullOrEmpty(qrState) && qrStep == null)
-            {
-                return false;
+                bool activeNode = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
+                    StringComparison.Ordinal);
+                return !activeNode;
             }
 
             if (drawStep != null && !string.IsNullOrEmpty(drawState))
@@ -286,6 +298,8 @@ namespace Bpf.Networking
             drawStep = null;
             qrStep = null;
             referenceScanAttempted = false;
+            referenceSceneHandle = -1;
+            wasActiveNode = false;
         }
 
         private static void MergeWithPrefix(Dictionary<string, string> target, string prefix, string json)
