@@ -6,8 +6,9 @@ using NUnit.Framework;
 using UnityEngine;
 
 /// <summary>
-/// 回归检查：多人房间视频面板只在本地 XR 相机前方跟随，
-/// 相机缺失时隐藏等待重试，离房/停用时清理并隐藏面板，单机分支维持原摆放。
+/// 回归检查：多人房间视频面板只在生成时放到本地 XR 相机前方一次，
+/// 之后保持固定世界位姿、不随视角移动或转向；相机缺失时隐藏等待重试，
+/// 离房/停用时清理并隐藏面板，单机分支维持原摆放。
 /// </summary>
 public sealed class TexCore_VideoLocalViewFollowTests
 {
@@ -44,7 +45,7 @@ public sealed class TexCore_VideoLocalViewFollowTests
     }
 
     [Test]
-    public void Follower_PlacesPanelInFrontOfLocalCamera_AndFollowsMoveAndTurn()
+    public void Follower_PlacesPanelInFrontOfLocalCamera_AndStaysFixedAfterMoveAndTurn()
     {
         Camera camera = CreateCamera(out _);
         Transform cameraTransform = camera.transform;
@@ -62,16 +63,21 @@ public sealed class TexCore_VideoLocalViewFollowTests
         AssertPanelInFrontOf(panel, cameraTransform);
         AssertWorldSize(panel, 1.0f, 0.6f);
 
+        Vector3 placedPosition = panel.position;
+        Quaternion placedRotation = panel.rotation;
         Vector3 matchedScale = panel.localScale;
 
         cameraTransform.position = new Vector3(-2f, 1.2f, 3f);
         cameraTransform.rotation = Quaternion.Euler(-20f, 120f, 8f);
         follower.Tick();
 
-        AssertPanelInFrontOf(panel, cameraTransform);
+        Assert.That(Vector3.Distance(panel.position, placedPosition), Is.LessThan(1e-5f),
+            "生成后不应随相机移动重新定位。");
+        Assert.That(Quaternion.Angle(panel.rotation, placedRotation), Is.LessThan(0.01f),
+            "生成后不应随相机转向改变朝向。");
         AssertWorldSize(panel, 1.0f, 0.6f);
         Assert.That(Vector3.Distance(panel.localScale, matchedScale), Is.LessThan(1e-4f),
-            "跟随过程中不应重新计算或漂移面板尺寸。");
+            "面板尺寸不应在生成后漂移。");
         Assert.That(panel.gameObject.GetComponentsInChildren<Canvas>(true).Length, Is.EqualTo(1),
             "不应创建额外视频面板 Canvas。");
         Assert.That(UnityEngine.Object.FindObjectsOfType<TexCore_LocalViewVideoFollower>(true).Length,
@@ -79,7 +85,7 @@ public sealed class TexCore_VideoLocalViewFollowTests
     }
 
     [Test]
-    public void Follower_StaysHiddenUntilCameraAvailable_AndRebindsAfterLoss()
+    public void Follower_StaysHiddenUntilCameraAvailable_AndPlacesOnlyOnce()
     {
         Canvas canvas = CreatePanel(out RectTransform panel);
         TexCore_LocalViewVideoFollower follower =
@@ -92,20 +98,39 @@ public sealed class TexCore_VideoLocalViewFollowTests
         Assert.That(canvas.worldCamera, Is.Null);
 
         Camera first = CreateCamera(out _);
+        first.enabled = false;
         first.transform.position = new Vector3(0f, 1.6f, -3f);
         first.transform.rotation = Quaternion.Euler(5f, 20f, 0f);
         currentCamera = first;
+        follower.Tick();
+
+        Assert.That(canvas.enabled, Is.False);
+        Assert.That(canvas.worldCamera, Is.Null);
+
+        first.enabled = true;
         follower.Tick();
 
         Assert.That(canvas.enabled, Is.True);
         Assert.That(canvas.worldCamera, Is.SameAs(first));
         AssertPanelInFrontOf(panel, first.transform);
 
-        first.gameObject.SetActive(false);
+        Vector3 placedPosition = panel.position;
+        Quaternion placedRotation = panel.rotation;
+
+        first.transform.position = new Vector3(2f, 1.4f, 1f);
+        first.transform.rotation = Quaternion.Euler(-15f, 75f, 0f);
         follower.Tick();
 
-        Assert.That(canvas.enabled, Is.False);
-        Assert.That(canvas.worldCamera, Is.Null);
+        Assert.That(Vector3.Distance(panel.position, placedPosition), Is.LessThan(1e-5f));
+        Assert.That(Quaternion.Angle(panel.rotation, placedRotation), Is.LessThan(0.01f));
+
+        // 生成后相机暂不可用不应隐藏或重新绑定到其他相机。
+        first.gameObject.SetActive(false);
+        follower.Tick();
+        Assert.That(canvas.enabled, Is.True);
+        Assert.That(canvas.worldCamera, Is.SameAs(first));
+        Assert.That(Vector3.Distance(panel.position, placedPosition), Is.LessThan(1e-5f));
+        Assert.That(Quaternion.Angle(panel.rotation, placedRotation), Is.LessThan(0.01f));
 
         Camera second = CreateCamera(out _);
         second.transform.position = new Vector3(3f, 1.5f, 2f);
@@ -114,8 +139,9 @@ public sealed class TexCore_VideoLocalViewFollowTests
         follower.Tick();
 
         Assert.That(canvas.enabled, Is.True);
-        Assert.That(canvas.worldCamera, Is.SameAs(second));
-        AssertPanelInFrontOf(panel, second.transform);
+        Assert.That(canvas.worldCamera, Is.SameAs(first));
+        Assert.That(Vector3.Distance(panel.position, placedPosition), Is.LessThan(1e-5f));
+        Assert.That(Quaternion.Angle(panel.rotation, placedRotation), Is.LessThan(0.01f));
     }
 
     [Test]

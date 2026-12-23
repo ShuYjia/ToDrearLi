@@ -4,9 +4,10 @@ using Bpf.Networking;
 using UnityEngine;
 
 /// <summary>
-/// 多人房间视频面板的本地视野跟随器。
-/// 只绑定本机 XR Rig 头部相机，把 World Space 面板固定在本地相机前方；
-/// 本地相机暂不可用时隐藏面板并定时重试，离房/停用时清理跟随状态并隐藏面板。
+/// 多人房间视频面板的本地视野摆放器。
+/// 只在视频生成（激活）时把 World Space 面板放到本机 XR Rig 头部相机前方一次，
+/// 之后面板保持固定世界位姿，不随用户视角移动或旋转；
+/// 本地相机暂不可用时隐藏面板并定时重试，离房/停用时清理状态并隐藏面板。
 /// </summary>
 [DisallowMultipleComponent]
 public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
@@ -23,10 +24,9 @@ public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
     private float retryIntervalSeconds = DefaultRetryInterval;
     private Func<bool> sessionActiveProvider;
     private Func<Camera> localCameraProvider;
-    private Camera boundCamera;
-    private Vector3 matchedLocalScale = Vector3.one;
     private float nextRetryTime;
     private bool active;
+    private bool placed;
 
     public void Begin(
         Canvas canvas,
@@ -40,7 +40,7 @@ public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
         if (canvas == null || panelRect == null)
         {
             BpfLog.Warning(BpfLogCategory.Scene, LogTag,
-                "本地视野跟随缺少 Canvas 或 RectTransform，跳过");
+                "本地视野摆放缺少 Canvas 或 RectTransform，跳过");
             active = false;
             return;
         }
@@ -53,10 +53,9 @@ public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
         localCameraProvider = cameraProvider ?? ResolveLocalXrCamera;
         retryIntervalSeconds = retryInterval;
 
-        boundCamera = null;
-        matchedLocalScale = Vector3.one;
         nextRetryTime = 0f;
         active = true;
+        placed = false;
 
         HidePanel();
         Tick();
@@ -65,7 +64,7 @@ public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
     public void StopAndHide()
     {
         active = false;
-        boundCamera = null;
+        placed = false;
         HidePanel();
     }
 
@@ -83,33 +82,25 @@ public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
             return;
         }
 
-        if (boundCamera != null && !IsUsableLocalCamera(boundCamera))
+        if (placed)
         {
-            boundCamera = null;
-            HidePanel();
-            nextRetryTime = Time.unscaledTime;
-        }
-
-        if (boundCamera == null)
-        {
-            if (Time.unscaledTime < nextRetryTime)
-            {
-                return;
-            }
-
-            nextRetryTime = Time.unscaledTime + Mathf.Max(0f, retryIntervalSeconds);
-            Camera candidate = localCameraProvider != null ? localCameraProvider() : null;
-            if (!IsUsableLocalCamera(candidate))
-            {
-                HidePanel();
-                return;
-            }
-
-            BindCamera(candidate);
             return;
         }
 
-        ApplyPose(boundCamera);
+        if (Time.unscaledTime < nextRetryTime)
+        {
+            return;
+        }
+
+        nextRetryTime = Time.unscaledTime + Mathf.Max(0f, retryIntervalSeconds);
+        Camera candidate = localCameraProvider != null ? localCameraProvider() : null;
+        if (!IsUsableLocalCamera(candidate))
+        {
+            HidePanel();
+            return;
+        }
+
+        BindCamera(candidate);
     }
 
     private void LateUpdate()
@@ -153,7 +144,6 @@ public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
 
     private void BindCamera(Camera camera)
     {
-        boundCamera = camera;
         panelCanvas.worldCamera = camera;
         panelCanvas.enabled = true;
 
@@ -167,10 +157,11 @@ public sealed class TexCore_LocalViewVideoFollower : MonoBehaviour
         float height = Vector3.Distance(corners[0], corners[1]);
         float scaleX = width > 0f ? targetWorldWidth / width : 1f;
         float scaleY = height > 0f ? targetWorldHeight / height : 1f;
-        matchedLocalScale = new Vector3(scaleX, scaleY, Mathf.Min(scaleX, scaleY));
+        Vector3 matchedLocalScale = new Vector3(scaleX, scaleY, Mathf.Min(scaleX, scaleY));
 
         panel.localScale = matchedLocalScale;
         ApplyPose(camera);
+        placed = true;
     }
 
     private void ApplyPose(Camera camera)
