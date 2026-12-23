@@ -181,7 +181,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.RackSpawnRequest, writer, NetworkDelivery.Reliable);
+                        manager, BpfNetMessage.RackSpawnRequest, writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "spawn_requested",
@@ -309,7 +309,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.RackPlacementRequest, writer, NetworkDelivery.Reliable);
+                        manager, BpfNetMessage.RackPlacementRequest, writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "placement_requested",
@@ -371,7 +371,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     manager.CustomMessagingManager.SendNamedMessageToAll(
-                        BpfNetMessage.RackPlacementResult, writer, NetworkDelivery.Reliable);
+                        BpfNetMessage.RackPlacementResult, writer, BpfNetSend.ReliableState);
                 }
             }
             catch (System.Exception e)
@@ -420,7 +420,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     manager.CustomMessagingManager.SendNamedMessageToAll(
-                        BpfNetMessage.RackDespawn, writer, NetworkDelivery.Reliable);
+                        BpfNetMessage.RackDespawn, writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "despawn_sent", "已广播销毁实例 #" + runtimeInstanceId);
@@ -492,7 +492,7 @@ namespace Bpf.Networking
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(4096, Allocator.Temp))
+                using (FastBufferWriter writer = new FastBufferWriter(16384, Allocator.Temp))
                 {
                     int count = entities != null ? entities.Count : 0;
                     writer.WriteValueSafe(count);
@@ -507,7 +507,7 @@ namespace Bpf.Networking
                     }
 
                     manager.CustomMessagingManager.SendNamedMessage(BpfNetMessage.RackSnapshot,
-                        clientId, writer, NetworkDelivery.Reliable);
+                        clientId, writer, BpfNetSend.ReliableState);
                 }
             }
             catch (System.Exception e)
@@ -978,7 +978,7 @@ namespace Bpf.Networking
                     writer.WriteNetworkSerializable(rejected);
                     manager.CustomMessagingManager.SendNamedMessage(
                         BpfNetMessage.RackPlacementResult, senderClientId, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
             }
             catch (System.Exception e)
@@ -1274,7 +1274,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     manager.CustomMessagingManager.SendNamedMessageToAll(
-                        BpfNetMessage.RackSpawn, writer, NetworkDelivery.Reliable);
+                        BpfNetMessage.RackSpawn, writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "spawn_broadcast",
@@ -1302,7 +1302,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     manager.CustomMessagingManager.SendNamedMessage(
-                        BpfNetMessage.RackSpawnResult, clientId, writer, NetworkDelivery.Reliable);
+                        BpfNetMessage.RackSpawnResult, clientId, writer, BpfNetSend.ReliableState);
                 }
             }
             catch (System.Exception e)

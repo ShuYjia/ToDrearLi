@@ -126,7 +126,7 @@ namespace Bpf.Networking
                     writer.WriteNetworkSerializable(payload);
                     // 各端上报只到 Host（NGO 客户端不能群发），见 BpfNetSend。
                     BpfNetSend.ToHostOrAll(
-                        NetworkManager, BpfNetMessage.CalibrationReport, writer, NetworkDelivery.Reliable);
+                        NetworkManager, BpfNetMessage.CalibrationReport, writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "reported",
@@ -242,7 +242,7 @@ namespace Bpf.Networking
                     {
                         writer.WriteNetworkSerializable(result);
                         messaging.SendNamedMessageToAll(
-                            BpfNetMessage.CalibrationComplete, writer, NetworkDelivery.Reliable);
+                            BpfNetMessage.CalibrationComplete, writer, BpfNetSend.ReliableState);
                     }
                 }
                 catch (System.Exception e)

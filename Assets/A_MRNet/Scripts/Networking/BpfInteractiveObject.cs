@@ -268,7 +268,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.InteractiveRequest, writer, NetworkDelivery.Reliable);
+                        manager, BpfNetMessage.InteractiveRequest, writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "grab_requested", "已上报抓取请求：" + id);
@@ -373,7 +373,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(manager, BpfNetMessage.InteractiveRequest, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
 
                 return true;

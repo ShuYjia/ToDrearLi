@@ -207,7 +207,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     manager.CustomMessagingManager.SendNamedMessageToAll(
-                        BpfNetMessage.AvEvent, writer, NetworkDelivery.Reliable);
+                        BpfNetMessage.AvEvent, writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "event_broadcast",
@@ -294,7 +294,7 @@ namespace Bpf.Networking
                     writer.WriteNetworkSerializable(payload);
                     manager.CustomMessagingManager.SendNamedMessage(
                         BpfNetMessage.AvActionRequest, NetworkManager.ServerClientId,
-                        writer, NetworkDelivery.Reliable);
+                        writer, BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "action_forwarded_to_host",
@@ -472,7 +472,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     manager.CustomMessagingManager.SendNamedMessage(
-                        BpfNetMessage.AvEvent, clientId, writer, NetworkDelivery.Reliable);
+                        BpfNetMessage.AvEvent, clientId, writer, BpfNetSend.ReliableState);
                 }
             }
             catch (System.Exception e)

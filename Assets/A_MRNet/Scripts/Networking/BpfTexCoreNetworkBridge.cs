@@ -252,7 +252,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.InteractionRequest, writer, NetworkDelivery.Reliable);
+                        manager, BpfNetMessage.InteractionRequest, writer, BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)

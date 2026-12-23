@@ -20,6 +20,17 @@ namespace Bpf.Networking
     public static class BpfNetSend
     {
         /// <summary>
+        /// 状态/快照类可靠消息统一使用的传输方式。
+        ///
+        /// NGO 1.5.2 的 <see cref="NetworkDelivery.Reliable"/> 走非分片消息，
+        /// 默认上限只有 1300 字节（NetworkMessageManager.DefaultNonFragmentedMessageMaxSize）。
+        /// 超过上限时 BytePacker 会抛 "Writing past the end of the buffer"，
+        /// 被各发送点的 catch 吞掉后表现为「快照/模块状态/交互请求永远发不出去」。
+        /// 状态同步载荷动辄数 KB，必须使用分片可靠传输。
+        /// </summary>
+        public const NetworkDelivery ReliableState = NetworkDelivery.ReliableFragmentedSequenced;
+
+        /// <summary>
         /// Server/Host：广播给全员；纯 Client：单发给 Host（ServerClientId）。
         /// </summary>
         public static void ToHostOrAll(

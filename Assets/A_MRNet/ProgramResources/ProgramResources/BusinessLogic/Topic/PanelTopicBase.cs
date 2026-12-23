@@ -101,14 +101,33 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
         //    TexCore_PlaneManager.self.mainCamera.transform.DOMove(topicData.sceneData.pos, 1f);
         //    TexCore_PlaneManager.self.mainCamera.transform.DORotate(topicData.sceneData.rot, 1f);
         //}
-        nodeIndex = (controlPlane.datas.GetIndexSelf());
-        topicIndex = (datas.GetIndexSelf());
-        topicIndexesResolved = true;
+        ResolveTopicContext();
         TexCore_EventCenter.Broadcast<int, int, int>(TexCore_EventType.设置物体状态, nodeIndex, topicIndex, 0);
         NotifyStepVoiceChanged();
     }
     protected int nodeIndex;
     protected int topicIndex;
+
+    /// <summary>
+    /// 解析当前题目所属节点/题目的索引（联机状态应用与步骤物体刷新都依赖它）。
+    /// 供未调用 base.Start 的题目子类（如 TexCore_VideoTopic）显式补齐。
+    /// </summary>
+    protected void ResolveTopicContext()
+    {
+        if (topicIndexesResolved)
+        {
+            return;
+        }
+
+        if (controlPlane == null || controlPlane.datas == null || datas == null)
+        {
+            return;
+        }
+
+        nodeIndex = controlPlane.datas.GetIndexSelf();
+        topicIndex = datas.GetIndexSelf();
+        topicIndexesResolved = true;
+    }
 
     /// <summary>
     /// False until <see cref="Start"/> has resolved the node and topic indexes.
@@ -321,6 +340,13 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
     }
 
     /// <summary>
+    /// 面板是否已完成本地初始化（题目数据与节点/题目序号就绪）。
+    /// 新建题目面板的 Start 在下一帧才执行，联机应用远端状态前必须先判断这里，
+    /// 否则当帧写入会被丢弃，客户端停在旧步骤/旧画面。
+    /// </summary>
+    public bool IsNetworkStateReady => topicData != null && topicIndexesResolved;
+
+    /// <summary>
     /// Client 侧网络状态应用入口（兼容旧 5 参数调用）。
     /// </summary>
     public virtual void ApplyNetworkState(
@@ -339,7 +365,7 @@ public class PanelTopicBase : TexCore_PlaneBase,IPanelInit
     {
         // Start 还没跑：题目数据尚未解析、节点/题目序号也还没算出来，
         // 此时写 stepIndex 会在 hintTexts 与物体状态广播处出错。下一帧镜像还会再来。
-        if (topicData == null || !topicIndexesResolved)
+        if (!IsNetworkStateReady)
         {
             return;
         }

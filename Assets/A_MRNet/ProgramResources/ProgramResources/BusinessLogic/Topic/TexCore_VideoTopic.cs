@@ -34,6 +34,10 @@ public class TexCore_VideoTopic : PanelTopicBase, IGetData
         {
             topicData = datas.selfDatas[0] as DataClass_Topic;
         }
+
+        // 视频题不调用 base.Start（基类 Start 会访问 hintTexts），
+        // 这里必须自己补齐节点/题目索引，否则联机状态无法应用到视频题面板。
+        ResolveTopicContext();
     }
 
     public override void OnEnable()

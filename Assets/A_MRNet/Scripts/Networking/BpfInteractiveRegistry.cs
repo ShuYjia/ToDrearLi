@@ -321,7 +321,7 @@ namespace Bpf.Networking
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(4096, Allocator.Temp))
+                using (FastBufferWriter writer = new FastBufferWriter(16384, Allocator.Temp))
                 {
                     writer.WriteValueSafe(count);
                     writer.WriteValueSafe(epoch);
@@ -335,7 +335,7 @@ namespace Bpf.Networking
                     }
 
                     manager.CustomMessagingManager.SendNamedMessage(BpfNetMessage.InteractiveSnapshot,
-                        clientId, writer, NetworkDelivery.Reliable);
+                        clientId, writer, BpfNetSend.ReliableState);
                 }
             }
             catch (System.Exception e)

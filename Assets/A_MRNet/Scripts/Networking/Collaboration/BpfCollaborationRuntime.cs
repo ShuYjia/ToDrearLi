@@ -740,7 +740,19 @@ namespace Bpf.Networking
         private ulong ComputeHostStateHash()
         {
             List<BpfModuleStateRecord> records = authority.SnapshotModuleStates();
-            return BpfSyncHash.ComputeNormalized(authority.StateVersion, authority.TopicSnapshot,
+
+            // 哈希必须按「线上传输后的快照内容」计算：BuildTopicStatePayload 会把
+            // 名称/选项/表单/专用状态截断到 FixedString 容量，客户端只能按截断后的
+            // 值重建快照。若 Host 用未截断的原值算哈希，字段超长时两端哈希永远不等，
+            // 每次快照都会被判 HashMismatch 并无限重拉。
+            BpfTopicSnapshot topic = authority.TopicSnapshot;
+            topic.nodeName = BpfCollabText.To64(topic.nodeName).ToString();
+            topic.topicName = BpfCollabText.To64(topic.topicName).ToString();
+            topic.selection = BpfCollabText.To512(topic.selection).ToString();
+            topic.formValues = BpfCollabText.To512(topic.formValues).ToString();
+            topic.specialState = BpfCollabText.To4096(topic.specialState).ToString();
+
+            return BpfSyncHash.ComputeNormalized(authority.StateVersion, topic,
                 records, BpfObjectStateRegistry.Snapshot());
         }
 
@@ -887,11 +899,11 @@ namespace Bpf.Networking
 
             try
             {
-                using (FastBufferWriter writer = new FastBufferWriter(4500, Allocator.Temp))
+                using (FastBufferWriter writer = new FastBufferWriter(8192, Allocator.Temp))
                 {
                     writer.WriteNetworkSerializable(payload);
                     messaging.SendNamedMessage(BpfNetMessage.BusinessResult, request.SenderClientId,
-                        writer, NetworkDelivery.Reliable);
+                        writer, BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)
@@ -924,12 +936,12 @@ namespace Bpf.Networking
                     if (targetClientId == ulong.MaxValue)
                     {
                         messaging.SendNamedMessageToAll(
-                            BpfNetMessage.TopicState, writer, NetworkDelivery.Reliable);
+                            BpfNetMessage.TopicState, writer, BpfNetSend.ReliableState);
                     }
                     else
                     {
                         messaging.SendNamedMessage(BpfNetMessage.TopicState, targetClientId,
-                            writer, NetworkDelivery.Reliable);
+                            writer, BpfNetSend.ReliableState);
                     }
                 }
             }
@@ -980,7 +992,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     messaging.SendNamedMessage(BpfNetMessage.TopicState, clientId, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)
@@ -1052,12 +1064,12 @@ namespace Bpf.Networking
                         if (targetClientId == ulong.MaxValue)
                         {
                             messaging.SendNamedMessageToAll(
-                                BpfNetMessage.CollaborationState, writer, NetworkDelivery.Reliable);
+                                BpfNetMessage.CollaborationState, writer, BpfNetSend.ReliableState);
                         }
                         else
                         {
                             messaging.SendNamedMessage(BpfNetMessage.CollaborationState, targetClientId,
-                                writer, NetworkDelivery.Reliable);
+                                writer, BpfNetSend.ReliableState);
                         }
                     }
                 }
@@ -1134,7 +1146,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     messaging.SendNamedMessage(BpfNetMessage.StateCommit, clientId, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)
@@ -1181,7 +1193,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(manifest);
                     manager.CustomMessagingManager.SendNamedMessage(BpfNetMessage.SnapshotManifest,
-                        clientId, writer, NetworkDelivery.Reliable);
+                        clientId, writer, BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)
@@ -1256,7 +1268,7 @@ namespace Bpf.Networking
                     {
                         writer.WriteNetworkSerializable(payload);
                         messaging.SendNamedMessage(BpfNetMessage.CollaborationState, clientId,
-                            writer, NetworkDelivery.Reliable);
+                            writer, BpfNetSend.ReliableState);
                     }
                 }
             }
@@ -1306,7 +1318,7 @@ namespace Bpf.Networking
                 int count = Mathf.Min(maxItems, Mathf.Max(0, states.Count - start));
                 try
                 {
-                    using (FastBufferWriter writer = new FastBufferWriter(8192, Allocator.Temp))
+                    using (FastBufferWriter writer = new FastBufferWriter(32768, Allocator.Temp))
                     {
                         writer.WriteValueSafe(count);
                         writer.WriteValueSafe(sessionEpoch);
@@ -1321,7 +1333,7 @@ namespace Bpf.Networking
                         }
 
                         messaging.SendNamedMessage(BpfNetMessage.ObjectSnapshot, clientId, writer,
-                            NetworkDelivery.Reliable);
+                            BpfNetSend.ReliableState);
                     }
                 }
                 catch (Exception e)
@@ -1486,7 +1498,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(manager, BpfNetMessage.SessionSnapshotRequest, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
 
                 BpfNetLog.Info(LogTag, "snapshot_requested",
@@ -2425,7 +2437,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(ack);
                     BpfNetSend.ToHostOrAll(manager, BpfNetMessage.StateAck, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)
@@ -2521,6 +2533,14 @@ namespace Bpf.Networking
             }
 
             if (!string.IsNullOrEmpty(topicName) && panel.datas.name != topicName)
+            {
+                return false;
+            }
+
+            // 切题后新建的面板 Start 在下一帧才执行，topicData / 序号尚未就绪。
+            // 此时若继续应用，ApplyNetworkState 会静默丢弃这次状态；返回 false
+            // 让 ApplyPendingRemoteTopic / 快照事务下一帧重试，避免客户端停在旧步骤。
+            if (!panel.IsNetworkStateReady)
             {
                 return false;
             }
@@ -3029,7 +3049,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     messaging.SendNamedMessageToAll(BpfNetMessage.InteractivePose, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)
@@ -3341,12 +3361,12 @@ namespace Bpf.Networking
                     if (targetClientId == ulong.MaxValue)
                     {
                         messaging.SendNamedMessageToAll(BpfNetMessage.InteractiveResult, writer,
-                            NetworkDelivery.Reliable);
+                            BpfNetSend.ReliableState);
                     }
                     else
                     {
                         messaging.SendNamedMessage(BpfNetMessage.InteractiveResult, targetClientId,
-                            writer, NetworkDelivery.Reliable);
+                            writer, BpfNetSend.ReliableState);
                     }
                 }
             }
@@ -3373,7 +3393,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     messaging.SendNamedMessage(BpfNetMessage.InteractiveResult, clientId, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
             }
             catch (Exception e)
@@ -3953,7 +3973,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(manager, BpfNetMessage.InteractionRequest, writer,
-                        NetworkDelivery.Reliable);
+                        BpfNetSend.ReliableState);
                 }
 
                 return true;
