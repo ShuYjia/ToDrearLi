@@ -328,13 +328,29 @@ namespace Bpf.Networking
             return BpfCollabJson.Serialize(map);
         }
 
-        public void ApplyRemoteState(string stateJson, int stateVersion)
+        public bool ApplyRemoteState(string stateJson, int stateVersion)
         {
             EnsureReferences();
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson ?? string.Empty);
             if (map.Count == 0)
             {
-                return;
+                return true;
+            }
+
+            if (bootstrap == null)
+            {
+                return false;
+            }
+
+            bool hasIpForm = map.ContainsKey("ip.form") || map.ContainsKey("ip.msg");
+            if (hasIpForm && ipStep == null)
+            {
+                return false;
+            }
+
+            if (inputSteps.Length == 0 && map.ContainsKey("in0.name"))
+            {
+                return false;
             }
 
             int ipPage = BpfCollabJson.GetInt(stateJson, "ipPage", 0);
@@ -384,6 +400,8 @@ namespace Bpf.Networking
                     ApplyInputStepState(step, stateJson, prefix);
                 }
             }
+
+            return true;
         }
 
         private static void ApplyInputStepState(TexCore_M02InputValidationStep step,

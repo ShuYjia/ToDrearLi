@@ -171,12 +171,12 @@ namespace Bpf.Networking
 
             yield return new WaitForSeconds(0.2f);
 
-            // ---------------------------------------------------------- C8 镜像接收
+            // ---------------------------------------------------------- C8 状态接收
             SendTopicState(ClientA, 3, 77);
             yield return null;
-            bool mirrorStored = ReadBridgeFlag("hasRemoteTopicState");
-            Check("C8 客户端侧收到面板状态镜像并入库", mirrorStored,
-                "hasRemoteTopicState=" + mirrorStored);
+            bool stateStored = ReadRuntimeFlag("hasRemoteTopicState");
+            Check("C8 状态由统一运行时接收并入库", stateStored,
+                "hasRemoteTopicState=" + stateStored);
 
             // ---------------------------------------------------------- 收尾
             root.RoomService.LeaveRoom();
@@ -214,9 +214,12 @@ namespace Bpf.Networking
             }
         }
 
+        private static uint poseSequence;
+
         private static void SendInteractivePose(
             ulong clientId, BpfObjectId id, Vector3 position, bool held)
         {
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
             BpfInteractivePosePayload payload = new BpfInteractivePosePayload
             {
                 id = id,
@@ -229,6 +232,9 @@ namespace Bpf.Networking
                 rotW = 1f,
                 ownerClientId = clientId,
                 held = held,
+                epoch = runtime != null ? runtime.SessionEpoch : 0,
+                seq = ++poseSequence,
+                flags = held ? BpfInteractivePoseFlags.Held : BpfInteractivePoseFlags.Final,
             };
 
             using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
@@ -261,6 +267,18 @@ namespace Bpf.Networking
 
         private static void SendTopicState(ulong senderClientId, int stepIndex, int haveScore)
         {
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime == null)
+            {
+                return;
+            }
+
+            // 自测直接驱动客户端状态接收分支：模拟已完成快照后再收到增量面板状态。
+            System.Reflection.FieldInfo readyField = typeof(BpfCollaborationRuntime).GetField(
+                "clientSnapshotReady",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            readyField?.SetValue(runtime, true);
+
             BpfTopicStatePayload payload = new BpfTopicStatePayload
             {
                 epoch = 7,
@@ -269,16 +287,9 @@ namespace Bpf.Networking
                 errorNum = 1,
                 isSubmit = false,
                 topicName = new FixedString64Bytes("自测题目"),
+                sessionEpoch = runtime.SessionEpoch,
             };
-
-            using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
-            {
-                writer.WriteNetworkSerializable(payload);
-                byte[] bytes = writer.ToArray();
-                FastBufferReader reader = new FastBufferReader(bytes, Allocator.Temp);
-                BpfTexCoreNetworkBridge.HandleTopicState(senderClientId, reader);
-                reader.Dispose();
-            }
+            runtime.HandleTopicStatePayload(payload);
         }
 
         // ------------------------------------------------------------ 工具
@@ -316,17 +327,17 @@ namespace Bpf.Networking
             return go;
         }
 
-        private static bool ReadBridgeFlag(string fieldName)
+        private static bool ReadRuntimeFlag(string fieldName)
         {
-            BpfTexCoreNetworkBridge bridge = BpfTexCoreNetworkBridge.Instance;
-            if (bridge == null)
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime == null)
             {
                 return false;
             }
 
-            var field = bridge.GetType().GetField(fieldName,
+            var field = runtime.GetType().GetField(fieldName,
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            return field != null && (bool)field.GetValue(bridge);
+            return field != null && (bool)field.GetValue(runtime);
         }
 
         private void Check(string name, bool ok, string detail)

@@ -12,9 +12,9 @@ namespace Bpf.Networking.Tests
     public sealed class BpfCollaborationProtocolTests
     {
         [Test]
-        public void ProtocolVersion_IsFive_AndScopeSplitsLegacyExcludedAndSupported()
+        public void ProtocolVersion_IsSix_AndScopeSplitsLegacyExcludedAndSupported()
         {
-            Assert.AreEqual(5, BpfLanNetworkSettings.CurrentProtocolVersion);
+            Assert.AreEqual(6, BpfLanNetworkSettings.CurrentProtocolVersion);
             Assert.AreEqual(8, BpfCollaborationScope.AllSupportedNodes.Count);
             Assert.IsTrue(BpfCollaborationScope.IsSupportedNode(BpfCollaborationScope.M02));
             Assert.IsTrue(BpfCollaborationScope.IsSupportedNode(BpfCollaborationScope.M05));
@@ -375,28 +375,32 @@ namespace Bpf.Networking.Tests
             session.EnterNode(0, BpfCollaborationScope.M09);
             int versionAtStart = session.HostAuthority.StateVersion;
 
-            BpfRequestOutcome moveA = session.Submit(1, BpfOperationKind.ModuleAction, "M09|RobotMove",
-                inputData: BpfCollabJson.FromPairs("x", "1", "y", "0", "z", "0"),
+            BpfRequestOutcome moveA = session.Submit(1, BpfOperationKind.ModuleAction, "M09|Checkpoint",
+                inputData: BpfCollabJson.FromPairs("index", "0"),
                 expectedVersionOverride: versionAtStart);
             Assert.IsTrue(moveA.Accepted, moveA.ToString());
             Assert.Greater(moveA.StateVersion, versionAtStart);
 
-            // B 用同一旧版本操作同一模块的不同业务命令（机器人继续移动），仍并行接受。
-            BpfRequestOutcome moveB = session.Submit(2, BpfOperationKind.ModuleAction, "M09|RobotMove",
-                inputData: BpfCollabJson.FromPairs("x", "2", "y", "0", "z", "0"),
+            // B 用同一旧版本操作同一模块的下一个离散检查点，仍并行接受。
+            BpfRequestOutcome moveB = session.Submit(2, BpfOperationKind.ModuleAction, "M09|Checkpoint",
+                inputData: BpfCollabJson.FromPairs("index", "1"),
                 expectedVersionOverride: versionAtStart);
             Assert.IsTrue(moveB.Accepted, moveB.ToString());
             Assert.AreEqual("2", BpfCollabJson.Get(
-                session.HostModuleStates["09机器人入场|M09"], "x", string.Empty));
+                session.HostModuleStates["09机器人入场|M09"], "checkpoint", string.Empty));
+
+            // 连续位姿动作已迁移到连续通道，模块动作不再接受可靠位姿命令。
+            BpfRequestOutcome legacyMove = session.Submit(1, BpfOperationKind.ModuleAction, "M09|RobotMove",
+                inputData: BpfCollabJson.FromPairs("x", "1", "y", "0", "z", "0"),
+                expectedVersionOverride: versionAtStart);
+            Assert.IsFalse(legacyMove.Accepted);
+            Assert.AreEqual("unknown_m09_command", legacyMove.Reason);
 
             // 模块动作按模块内部顺序校验：跳过顺序的检查点即便又老版本也由业务拒绝。
             BpfRequestOutcome cp0 = session.Submit(1, BpfOperationKind.ModuleAction, "M09|Checkpoint",
-                inputData: BpfCollabJson.FromPairs("index", "1"), expectedVersionOverride: versionAtStart);
+                inputData: BpfCollabJson.FromPairs("index", "5"), expectedVersionOverride: versionAtStart);
             Assert.IsFalse(cp0.Accepted);
             Assert.AreEqual("checkpoint_out_of_order", cp0.Reason);
-            BpfRequestOutcome cpOk = session.Submit(1, BpfOperationKind.ModuleAction, "M09|Checkpoint",
-                inputData: BpfCollabJson.FromPairs("index", "0"));
-            Assert.IsTrue(cpOk.Accepted, cpOk.ToString());
             session.AssertConverged();
 
             // 必须严格版本的输入操作使用旧版本则被权威拒绝。
@@ -566,8 +570,9 @@ namespace Bpf.Networking.Tests
                 return "{}";
             }
 
-            public void ApplyRemoteState(string stateJson, int stateVersion)
+            public bool ApplyRemoteState(string stateJson, int stateVersion)
             {
+                return true;
             }
 
             public void OnRoomReset()
@@ -1213,13 +1218,6 @@ namespace Bpf.Networking.Tests
 
             switch (command)
             {
-                case "RobotMove":
-                    state["x"] = BpfCollabJson.Get(data, "x", "0");
-                    state["y"] = BpfCollabJson.Get(data, "y", "0");
-                    state["z"] = BpfCollabJson.Get(data, "z", "0");
-                    moduleState = BpfCollabJson.Serialize(state);
-                    result = BpfAuthorityExecutionResult.Ok(true, moduleState);
-                    return true;
                 case "Checkpoint":
                     int next = BpfCollabJson.GetInt(state, "checkpoint", 0);
                     int index = ReadIndex(request);
@@ -1263,19 +1261,6 @@ namespace Bpf.Networking.Tests
                     }
 
                     state["summoned"] = "1";
-                    moduleState = BpfCollabJson.Serialize(state);
-                    result = BpfAuthorityExecutionResult.Ok(true, moduleState);
-                    return true;
-                case "RackPose":
-                    if (BpfCollabJson.Get(state, "summoned", "0") != "1")
-                    {
-                        result = BpfAuthorityExecutionResult.Reject("rack_not_summoned");
-                        return true;
-                    }
-
-                    state["x"] = BpfCollabJson.Get(data, "x", "0");
-                    state["y"] = BpfCollabJson.Get(data, "y", "0");
-                    state["z"] = BpfCollabJson.Get(data, "z", "0");
                     moduleState = BpfCollabJson.Serialize(state);
                     result = BpfAuthorityExecutionResult.Ok(true, moduleState);
                     return true;
@@ -1595,22 +1580,10 @@ namespace Bpf.Networking.Tests
         }
 
         [Test]
-        public void M09_Checkpoints_RobotPose_LateJoin_AndReconnectSnapshot()
+        public void M09_Checkpoints_LateJoin_AndReconnectSnapshot()
         {
             LoopbackSession session = new LoopbackSession();
             session.EnterNode(1, BpfCollaborationScope.M09, "机器人入场");
-
-            // A 召唤/移动机器人；B 用相同状态版本并行移动也被接受。
-            int v = session.HostAuthority.StateVersion;
-            BpfRequestOutcome moveA = session.Submit(1, BpfOperationKind.ModuleAction, "M09|RobotMove",
-                inputData: BpfCollabJson.FromPairs("x", "1.5", "y", "0", "z", "2"), expectedVersionOverride: v);
-            Assert.IsTrue(moveA.Accepted, moveA.ToString());
-            BpfRequestOutcome moveB = session.Submit(2, BpfOperationKind.ModuleAction, "M09|RobotMove",
-                inputData: BpfCollabJson.FromPairs("x", "2.5", "y", "0", "z", "3"), expectedVersionOverride: v);
-            Assert.IsTrue(moveB.Accepted, moveB.ToString());
-            Assert.AreEqual("2.5", BpfCollabJson.Get(
-                session.HostModuleStates[BpfCollaborationScope.M09 + "|M09"], "x", string.Empty));
-            session.AssertConverged();
 
             // 检查点严格按序：跨端交替完成 0/1/2。
             BpfRequestOutcome skip = session.Submit(1, BpfOperationKind.ModuleAction, "M09|Checkpoint",
@@ -1628,27 +1601,30 @@ namespace Bpf.Networking.Tests
                 session.HostModuleStates[BpfCollaborationScope.M09 + "|M09"], "checkpoint", 0));
             session.AssertConverged();
 
+            // 模块动作不再接受可靠位姿命令。
+            BpfRequestOutcome legacyMove = session.Submit(1, BpfOperationKind.ModuleAction, "M09|RobotMove",
+                inputData: BpfCollabJson.FromPairs("x", "1.5", "y", "0", "z", "2"));
+            Assert.IsFalse(legacyMove.Accepted);
+            Assert.AreEqual("unknown_m09_command", legacyMove.Reason);
+
             // 模拟 Client B 断线重连：Host 清理其旧占用与去重窗口后，重发快照可恢复共享状态。
             session.Submit(2, BpfOperationKind.Grab, "Grab", new BpfObjectId("03SingleplayerScene", "tool-b"));
             session.HostAuthority.OnClientDisconnected(2);
-            BpfRequestOutcome reconnectSeq = session.Submit(2, BpfOperationKind.ModuleAction, "M09|RobotMove",
-                inputData: BpfCollabJson.FromPairs("x", "3", "y", "0", "z", "4"), seqOverride: 1,
+            BpfRequestOutcome reconnectSeq = session.Submit(2, BpfOperationKind.ModuleAction, "M09|Checkpoint",
+                inputData: BpfCollabJson.FromPairs("index", "3"), seqOverride: 1,
                 expectedVersionOverride: session.HostAuthority.StateVersion);
             Assert.IsTrue(reconnectSeq.Accepted, reconnectSeq.ToString());
             Assert.IsFalse(reconnectSeq.IsDuplicate);
+            Assert.AreEqual(4, BpfCollabJson.GetInt(
+                session.HostModuleStates[BpfCollaborationScope.M09 + "|M09"], "checkpoint", 0));
             session.AssertConverged();
         }
 
         [Test]
-        public void M10AndM11_RackEntryWorkflow_SummonPose_Completion_AndReusedBackpackKeys()
+        public void M10AndM11_RackEntryWorkflow_SummonCompletion_AndReusedBackpackKeys()
         {
             LoopbackSession session = new LoopbackSession();
             session.EnterNode(1, BpfCollaborationScope.M10, "货架入场");
-
-            BpfRequestOutcome poseBefore = session.Submit(2, BpfOperationKind.ModuleAction, "M10|RackPose",
-                inputData: BpfCollabJson.FromPairs("x", "1", "y", "0", "z", "1"));
-            Assert.IsFalse(poseBefore.Accepted);
-            Assert.AreEqual("rack_not_summoned", poseBefore.Reason);
 
             BpfRequestOutcome summon = session.Submit(2, BpfOperationKind.ModuleAction, "M10|SummonRack");
             Assert.IsTrue(summon.Accepted, summon.ToString());
@@ -1656,16 +1632,11 @@ namespace Bpf.Networking.Tests
             Assert.IsFalse(duplicateSummon.Accepted);
             Assert.AreEqual("rack_already_summoned", duplicateSummon.Reason);
 
-            // A/B 在相同旧版本下持续拖动货架位姿，仍可并行被接受。
-            int v = session.HostAuthority.StateVersion;
-            BpfRequestOutcome poseA = session.Submit(1, BpfOperationKind.ModuleAction, "M10|RackPose",
-                inputData: BpfCollabJson.FromPairs("x", "1.2", "y", "0", "z", "1.2"), expectedVersionOverride: v);
-            Assert.IsTrue(poseA.Accepted, poseA.ToString());
-            BpfRequestOutcome poseB = session.Submit(2, BpfOperationKind.ModuleAction, "M10|RackPose",
-                inputData: BpfCollabJson.FromPairs("x", "1.8", "y", "0", "z", "1.8"), expectedVersionOverride: v);
-            Assert.IsTrue(poseB.Accepted, poseB.ToString());
-            Assert.AreEqual("1.8", BpfCollabJson.Get(
-                session.HostModuleStates[BpfCollaborationScope.M10 + "|M10"], "x", string.Empty));
+            // 货架位姿走连续通道，模块动作不再接受可靠 RackPose。
+            BpfRequestOutcome legacyPose = session.Submit(1, BpfOperationKind.ModuleAction, "M10|RackPose",
+                inputData: BpfCollabJson.FromPairs("x", "1.2", "y", "0", "z", "1.2"));
+            Assert.IsFalse(legacyPose.Accepted);
+            Assert.AreEqual("unknown_rack_entry_command", legacyPose.Reason);
             session.AssertConverged();
 
             // 进入 M11（复用同一工作流与背包组件）：M10 模块键不可用，M11 独立工作流从召唤开始。
@@ -1676,9 +1647,10 @@ namespace Bpf.Networking.Tests
 
             BpfRequestOutcome m11Summon = session.Submit(2, BpfOperationKind.ModuleAction, "M11|SummonRack");
             Assert.IsTrue(m11Summon.Accepted, m11Summon.ToString());
-            BpfRequestOutcome m11Pose = session.Submit(1, BpfOperationKind.ModuleAction, "M11|RackPose",
+            BpfRequestOutcome m11LegacyPose = session.Submit(1, BpfOperationKind.ModuleAction, "M11|RackPose",
                 inputData: BpfCollabJson.FromPairs("x", "2.2", "y", "0", "z", "2.2"));
-            Assert.IsTrue(m11Pose.Accepted, m11Pose.ToString());
+            Assert.IsFalse(m11LegacyPose.Accepted);
+            Assert.AreEqual("unknown_rack_entry_command", m11LegacyPose.Reason);
             BpfRequestOutcome m11Complete = session.Submit(2, BpfOperationKind.ModuleComplete, "M11Workflow");
             Assert.IsTrue(m11Complete.Accepted, m11Complete.ToString());
             session.AssertConverged();

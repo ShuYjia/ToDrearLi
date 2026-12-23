@@ -9,7 +9,7 @@ namespace Bpf.Networking
     /// M09 机器人入场全员协作适配：
     ///   - 32 个 AGV 配网检查点（29 按钮 + 3 输入框）顺序与输入值同步；
     ///   - 8 个拆钉步骤与最近固定钉分配由 Host 计算并广播；
-    ///   - 机器人位姿由移动方上报，Host 校验/应用后广播给全员。
+    ///   - 机器人位姿由统一连续物体通道同步，模块状态不再携带位姿。
     /// </summary>
     [DisallowMultipleComponent]
     public sealed class BpfM09CollaborationSync : MonoBehaviour, IBpfCollaborativeModule
@@ -20,10 +20,6 @@ namespace Bpf.Networking
         private TexCore_PassiveUIEventStep checkpointStep;
         private TexCore_M09DrillNearestScrew drillNearest;
         private TexCore_M09RobotTranslationOnly robot;
-        private Vector3 lastSentRobotPosition;
-        private Quaternion lastSentRobotRotation = Quaternion.identity;
-        private bool hasLastSentRobotPose;
-        private float nextRobotMoveRequestTime;
 
         private void OnEnable()
         {
@@ -73,51 +69,6 @@ namespace Bpf.Networking
             }
         }
 
-        private void Update()
-        {
-            if (!BpfCollaborationRequestApi.IsPlayingClient() || BpfStepAuthority.IsRemoteApplying)
-            {
-                return;
-            }
-
-            if (BpfStepAuthority.ActiveNodeName() != BpfCollaborationScope.M09)
-            {
-                return;
-            }
-
-            EnsureReferences();
-            if (robot == null) return;
-            Transform body = robot.BodyTransform;
-            if (body == null) return;
-
-            Vector3 position = body.position;
-            Quaternion rotation = body.rotation;
-            if (!hasLastSentRobotPose)
-            {
-                lastSentRobotPosition = position;
-                lastSentRobotRotation = rotation;
-                hasLastSentRobotPose = true;
-                return;
-            }
-
-            if (Time.unscaledTime < nextRobotMoveRequestTime)
-            {
-                return;
-            }
-
-            if (Vector3.Distance(position, lastSentRobotPosition) < 0.02f &&
-                Quaternion.Angle(rotation, lastSentRobotRotation) < 2f)
-            {
-                return;
-            }
-
-            nextRobotMoveRequestTime = Time.unscaledTime + 0.1f;
-            lastSentRobotPosition = position;
-            lastSentRobotRotation = rotation;
-            BpfCollaborationRequestApi.RequestModuleAction(
-                "M09", "RobotMove", SerializePose(position, rotation));
-        }
-
         public bool TryHandleAuthorityRequest(in BpfRequestEnvelope request,
             out BpfAuthorityExecutionResult execution)
         {
@@ -133,8 +84,6 @@ namespace Bpf.Networking
             {
                 case "Checkpoint":
                     return HandleCheckpoint(data, out execution);
-                case "RobotMove":
-                    return HandleRobotMove(data, out execution);
                 default:
                     execution = default;
                     return false;
@@ -169,31 +118,6 @@ namespace Bpf.Networking
             return true;
         }
 
-        private bool HandleRobotMove(string data, out BpfAuthorityExecutionResult execution)
-        {
-            if (robot == null)
-            {
-                execution = BpfAuthorityExecutionResult.Reject("m09_robot_missing");
-                return true;
-            }
-
-            Vector3 position = new Vector3(
-                ReadFloat(data, "x"), ReadFloat(data, "y"), ReadFloat(data, "z"));
-            Quaternion rotation = new Quaternion(
-                ReadFloat(data, "qx"), ReadFloat(data, "qy"), ReadFloat(data, "qz"), ReadFloat(data, "qw", 1f));
-            Transform body = robot.BodyTransform;
-            bool changed = body == null ||
-                Vector3.Distance(body.position, position) >= 0.005f ||
-                Quaternion.Angle(body.rotation, rotation) >= 0.5f;
-            if (changed)
-            {
-                robot.ApplyCollaborationPose(position, rotation);
-            }
-
-            execution = BpfAuthorityExecutionResult.Ok(changed, SerializePose(position, rotation));
-            return true;
-        }
-
         public string CaptureState()
         {
             EnsureReferences();
@@ -214,52 +138,39 @@ namespace Bpf.Networking
                 }
             }
 
-            if (robot != null && robot.BodyTransform != null)
-            {
-                Transform body = robot.BodyTransform;
-                map["r.x"] = body.position.x.ToString("F4", CultureInfo.InvariantCulture);
-                map["r.y"] = body.position.y.ToString("F4", CultureInfo.InvariantCulture);
-                map["r.z"] = body.position.z.ToString("F4", CultureInfo.InvariantCulture);
-                map["r.qx"] = body.rotation.x.ToString("F4", CultureInfo.InvariantCulture);
-                map["r.qy"] = body.rotation.y.ToString("F4", CultureInfo.InvariantCulture);
-                map["r.qz"] = body.rotation.z.ToString("F4", CultureInfo.InvariantCulture);
-                map["r.qw"] = body.rotation.w.ToString("F4", CultureInfo.InvariantCulture);
-            }
-
             return map.Count > 0 ? BpfCollabJson.Serialize(map) : string.Empty;
         }
 
-        public void ApplyRemoteState(string stateJson, int stateVersion)
+        public bool ApplyRemoteState(string stateJson, int stateVersion)
         {
             EnsureReferences();
-            if (string.IsNullOrEmpty(stateJson)) return;
+            if (string.IsNullOrEmpty(stateJson)) return true;
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
-            if (map.Count == 0) return;
+            if (map.Count == 0) return true;
 
             string checkpointJson = ExtractWithPrefix(map, "p.");
+            if (!string.IsNullOrEmpty(checkpointJson) && checkpointStep == null)
+            {
+                return false;
+            }
+
+            string drillJson = ExtractWithPrefix(map, "d.");
+            if (!string.IsNullOrEmpty(drillJson) && drillNearest == null)
+            {
+                return false;
+            }
+
             if (checkpointStep != null && !string.IsNullOrEmpty(checkpointJson))
             {
                 checkpointStep.ApplyCollaborationState(checkpointJson, stateVersion);
             }
 
-            string drillJson = ExtractWithPrefix(map, "d.");
             if (drillNearest != null && !string.IsNullOrEmpty(drillJson))
             {
                 drillNearest.ApplyCollaborationState(drillJson, stateVersion);
             }
 
-            if (robot != null && map.ContainsKey("r.x"))
-            {
-                Vector3 position = new Vector3(
-                    ReadFloat(stateJson, "r.x"), ReadFloat(stateJson, "r.y"), ReadFloat(stateJson, "r.z"));
-                Quaternion rotation = new Quaternion(
-                    ReadFloat(stateJson, "r.qx"), ReadFloat(stateJson, "r.qy"),
-                    ReadFloat(stateJson, "r.qz"), ReadFloat(stateJson, "r.qw", 1f));
-                robot.ApplyCollaborationPose(position, rotation);
-                lastSentRobotPosition = position;
-                lastSentRobotRotation = rotation;
-                hasLastSentRobotPose = true;
-            }
+            return true;
         }
 
         public void OnRoomReset()
@@ -267,20 +178,7 @@ namespace Bpf.Networking
             checkpointStep = null;
             drillNearest = null;
             robot = null;
-            hasLastSentRobotPose = false;
             referenceScanAttempted = false;
-        }
-
-        private static string SerializePose(Vector3 position, Quaternion rotation)
-        {
-            return BpfCollabJson.FromPairs(
-                "x", position.x.ToString("F4", CultureInfo.InvariantCulture),
-                "y", position.y.ToString("F4", CultureInfo.InvariantCulture),
-                "z", position.z.ToString("F4", CultureInfo.InvariantCulture),
-                "qx", rotation.x.ToString("F4", CultureInfo.InvariantCulture),
-                "qy", rotation.y.ToString("F4", CultureInfo.InvariantCulture),
-                "qz", rotation.z.ToString("F4", CultureInfo.InvariantCulture),
-                "qw", rotation.w.ToString("F4", CultureInfo.InvariantCulture));
         }
 
         private static float ReadFloat(string json, string key, float fallback = 0f)

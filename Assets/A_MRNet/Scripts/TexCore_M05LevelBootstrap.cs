@@ -312,6 +312,12 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
     [SerializeField] private Transform gridReference;
     [SerializeField] private LineRenderer previewLine;
     [SerializeField] private LineRenderer completedLineTemplate;
+    [SerializeField] private LineRenderer remotePreviewLine;
+    private bool localPreviewWasActive;
+    private BpfObjectId localPreviewHandle;
+    private float nextLocalPreviewSendTime;
+    private float remotePreviewHiddenUntil;
+    private const float RemotePreviewTimeout = 0.25f;
     [SerializeField] private GameObject finishMessage;
     [SerializeField] private GameObject errorMessage;
     [SerializeField] private UnityEvent onCorrectSegment;
@@ -745,6 +751,7 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
         CacheManipulators();
         ConfigureLineRenderer(previewLine);
         ConfigureLineRenderer(completedLineTemplate);
+        ConfigureRemotePreviewLine();
         ClearCompletedLines();
     }
 
@@ -849,6 +856,8 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
 
     private void OnDisable()
     {
+        StopLocalDrawPreview();
+        HideRemoteDrawPreview();
         TexCore_FocusHighlight.ClearFor(this);
         SetLaserSwitchOccludersSuppressed(false);
         SetDatumMarkersVisible(false);
@@ -933,6 +942,8 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
 
         segments[index].completed = true;
         endpointHighlightHoldUntil = Time.unscaledTime + EndpointHighlightHold;
+        remotePreviewHiddenUntil = Time.unscaledTime + RemotePreviewTimeout;
+        HideRemoteDrawPreview();
         DrawCompletedLine(index, segments[index]);
         onCorrectSegment?.Invoke();
         ShowLineProgress();
@@ -1282,6 +1293,16 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
         }
 
         UpdatePreparation();
+        if (stepActive && !completed && preparationPhase == PreparationPhase.DrawLines)
+        {
+            UpdateDrawPreview();
+        }
+        else
+        {
+            StopLocalDrawPreview();
+            HideRemoteDrawPreview();
+        }
+
         if (BpfStepAuthority.IsRemoteApplying || BpfCollaborationRequestApi.IsPlayingClient())
         {
             // Client 不推进本地阶段；远端应用期间也不做本地标记。
@@ -2387,6 +2408,147 @@ public sealed class TexCore_M05DrawStep : TexCore_InteracterBase, ITexCoreUserCo
         line.useWorldSpace = true;
         line.positionCount = 2;
         line.enabled = false;
+    }
+
+    private void ConfigureRemotePreviewLine()
+    {
+        if (remotePreviewLine != null)
+        {
+            return;
+        }
+
+        if (completedLineTemplate != null)
+        {
+            Transform parent = visibilityRoot != null
+                ? visibilityRoot
+                : completedLineTemplate.transform.parent;
+            remotePreviewLine = Instantiate(completedLineTemplate, parent);
+            remotePreviewLine.gameObject.name = "M05_RemotePreviewLine";
+            remotePreviewLine.gameObject.SetActive(true);
+        }
+        else
+        {
+            GameObject go = new GameObject("M05_RemotePreviewLine");
+            if (visibilityRoot != null)
+            {
+                go.transform.SetParent(visibilityRoot, false);
+            }
+
+            remotePreviewLine = go.AddComponent<LineRenderer>();
+        }
+
+        ConfigureLineRenderer(remotePreviewLine);
+        remotePreviewLine.useWorldSpace = true;
+        remotePreviewLine.positionCount = 2;
+        remotePreviewLine.startColor = new Color(0.15f, 0.75f, 1f, 0.85f);
+        remotePreviewLine.endColor = new Color(0.15f, 0.75f, 1f, 0.85f);
+        remotePreviewLine.widthMultiplier = CompletedLineWidth;
+        remotePreviewLine.enabled = false;
+    }
+
+    private BpfInteractiveObject ResolveHeldDrawHandle()
+    {
+        Transform[] candidates =
+        {
+            interactionSource != null ? interactionSource.transform : null,
+            firstMoDouEnd,
+            secondMoDouEnd,
+            moDouRoot,
+        };
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            Transform candidate = candidates[i];
+            if (candidate == null)
+            {
+                continue;
+            }
+
+            BpfInteractiveObject interactive = candidate.GetComponentInParent<BpfInteractiveObject>();
+            if (interactive != null && interactive.LocalHeld)
+            {
+                return interactive;
+            }
+        }
+
+        return null;
+    }
+
+    private void UpdateDrawPreview()
+    {
+        BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+        BpfInteractiveObject held = runtime != null ? ResolveHeldDrawHandle() : null;
+        if (held != null && firstMoDouEnd != null && secondMoDouEnd != null)
+        {
+            HideRemoteDrawPreview();
+            float interval = 1f / Mathf.Max(5f, runtime.ContinuousStateHz);
+            if (!localPreviewWasActive || Time.unscaledTime >= nextLocalPreviewSendTime)
+            {
+                localPreviewHandle = held.Id;
+                localPreviewWasActive = runtime.PublishDrawPreview(localPreviewHandle,
+                    firstMoDouEnd.position, secondMoDouEnd.position, true);
+                nextLocalPreviewSendTime = Time.unscaledTime + interval;
+            }
+
+            return;
+        }
+
+        StopLocalDrawPreview();
+        if (runtime == null || Time.unscaledTime < remotePreviewHiddenUntil ||
+            remotePreviewLine == null)
+        {
+            HideRemoteDrawPreview();
+            return;
+        }
+
+        float age;
+        Vector3 startSession;
+        Vector3 endSession;
+        if (!runtime.TryGetRemoteDrawPreview(out startSession, out endSession, out age) ||
+            age > RemotePreviewTimeout)
+        {
+            HideRemoteDrawPreview();
+            return;
+        }
+
+        BpfSessionTransform transform = BpfSessionCalibration.LocalTransform;
+        Vector3 start = transform.valid
+            ? transform.ApplyInverseToPosition(startSession)
+            : startSession;
+        Vector3 end = transform.valid
+            ? transform.ApplyInverseToPosition(endSession)
+            : endSession;
+        remotePreviewLine.useWorldSpace = true;
+        remotePreviewLine.positionCount = 2;
+        remotePreviewLine.SetPosition(0, start);
+        remotePreviewLine.SetPosition(1, end);
+        if (!remotePreviewLine.enabled)
+        {
+            remotePreviewLine.enabled = true;
+        }
+    }
+
+    private void StopLocalDrawPreview()
+    {
+        if (!localPreviewWasActive)
+        {
+            return;
+        }
+
+        localPreviewWasActive = false;
+        nextLocalPreviewSendTime = 0f;
+        BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+        if (runtime != null)
+        {
+            runtime.PublishDrawPreview(localPreviewHandle, Vector3.zero, Vector3.zero, false);
+        }
+    }
+
+    private void HideRemoteDrawPreview()
+    {
+        if (remotePreviewLine != null && remotePreviewLine.enabled)
+        {
+            remotePreviewLine.enabled = false;
+        }
     }
 
     private void SetLineVisible(bool enabled)

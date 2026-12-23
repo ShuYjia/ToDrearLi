@@ -37,11 +37,11 @@ namespace Bpf.Networking
     {
         private const string LogTag = "Bpf|Interactive";
 
-        [Tooltip("位姿流发送频率（Hz）。低频权威写入，接收端插值补平滑。")]
-        [SerializeField] private float sendHz = 10f;
+        [Tooltip("旧版位姿流频率兼容字段；运行时统一读取 BpfLanNetworkSettings.EffectiveContinuousHz。")]
+        [SerializeField] private float sendHz = 25f;
 
-        [Tooltip("插值窗口（秒）：接收端按此刻前的历史位姿渲染，约等于 1.5 倍发送间隔。")]
-        [SerializeField] private float interpolationWindow = 0.15f;
+        [Tooltip("插值窗口（秒）：接收端按此刻前的历史位姿渲染，默认 2 / 连续同步频率。")]
+        [SerializeField] private float interpolationWindow = 0.08f;
 
         private ObjectManipulator manipulator;
         private BpfGrabGate grabGate;
@@ -50,6 +50,9 @@ namespace Bpf.Networking
 
         // 本地是否为当前拥有者（Host 仲裁通过后才置位）
         private bool localHeld;
+        private bool pendingGrab;
+        private uint ownerSeq;
+        private bool remoteLocked;
 
         // 网络占用门控：其他客户端持有时只更新这一个门控，
         // 不直接覆盖步骤脚本对 manipulator.enabled 的决定。
@@ -74,9 +77,12 @@ namespace Bpf.Networking
         private float latestReceiveTime;
 
         public BpfObjectId Id => id;
+        public BpfObjectId ObjectId => id;
 
         /// <summary>本机是否为该物体的当前拥有者。</summary>
         public bool LocalHeld => localHeld;
+        public bool PendingGrab => pendingGrab;
+        public uint OwnerSeq => ownerSeq;
 
         /// <summary>诊断用：本会话已发送的位姿流帧数（含落点帧）。</summary>
         public static int PoseFramesSent { get; private set; }
@@ -144,7 +150,10 @@ namespace Bpf.Networking
 
             if (localHeld)
             {
-                UpdateOwnerStream();
+                if (!boot.NetworkManager.IsServer)
+                {
+                    UpdateOwnerStream();
+                }
                 return;
             }
 
@@ -212,33 +221,43 @@ namespace Bpf.Networking
             grabStartRotation = transform.rotation;
             grabPoseCaptured = true;
 
-            if (manager.IsHost)
+            if (manager.IsServer)
             {
-                // Host 本地仲裁
-                if (BpfObjectStateRegistry.TryGet(id, out BpfObjectState existing)
-                    && existing.used && existing.ownerClientId != manager.LocalClientId)
+                BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+                if (runtime == null || !runtime.TryGrabHostLocal(id))
                 {
-                    BpfNetLog.Warning(LogTag, "grab_rejected",
-                        "对象已被占用：" + id + "（owner=" + existing.ownerClientId + "）");
+                    BpfNetLog.Warning(LogTag, "grab_rejected", "Host 本地仲裁拒绝：" + id);
+                    RestoreLocalGrab();
                     return false;
                 }
 
-                BpfObjectStateRegistry.Set(id, true, manager.LocalClientId, 1);
                 localHeld = true;
+                pendingGrab = false;
                 networkBlocked = false;
+                grabPoseCaptured = false;
                 ClearInterpolationBuffer();
                 ApplyManipulatorOwnership();
-                BroadcastResult(true, true, manager.LocalClientId);
                 BpfNetLog.Info(LogTag, "grab_executed", "Host 本地抓取：" + id);
                 return true;
             }
 
-            // Client：只发请求，等 Host 占用广播后开始流式发送
+            BpfCollaborationRuntime clientRuntime = BpfCollaborationRuntime.Instance;
+            if (clientRuntime == null || !clientRuntime.ClientSnapshotReady ||
+                !clientRuntime.ClientSyncHealthy)
+            {
+                RestoreLocalGrab();
+                return false;
+            }
+
+            pendingGrab = true;
             BpfInteractiveRequestPayload payload = new BpfInteractiveRequestPayload
             {
                 clientId = manager.LocalClientId,
                 id = id,
                 grab = true,
+                requestSeq = clientRuntime.NextClientRequestSeq(),
+                expectedStateVersion = clientRuntime.AppliedStateVersion,
+                actionKey = BpfCollabText.To64("Grab"),
             };
 
             try
@@ -254,7 +273,10 @@ namespace Bpf.Networking
             }
             catch (System.Exception e)
             {
+                pendingGrab = false;
+                RestoreLocalGrab();
                 BpfNetLog.Warning(LogTag, "grab_request_failed", e.Message);
+                return false;
             }
 
             return true;
@@ -263,57 +285,118 @@ namespace Bpf.Networking
         /// <summary>本地用户释放（MRTK 选择退出或手动调用）。</summary>
         public void EndLocalRelease()
         {
-            if (!localHeld)
+            if (!localHeld && !pendingGrab)
             {
                 return;
             }
 
+            BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
+            NetworkManager manager = boot != null ? boot.NetworkManager : null;
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+
+            // 授权返回前用户已经松手：补发取消/释放，避免 Host 留下孤儿占用。
+            if (!localHeld && pendingGrab)
+            {
+                pendingGrab = false;
+                if (manager != null && manager.IsListening && !manager.IsServer && runtime != null)
+                {
+                    SendInteractiveRequest(manager, runtime, false, 0f, 0f, 0f, 0f, 0f, 0f, 1f);
+                }
+
+                GrabPoseCapturedSafeReset();
+                ApplyManipulatorOwnership();
+                return;
+            }
+
+            // 释放请求携带最后位姿，Host 应用后再释放并广播可靠最终帧。
+            float[] finalPose = BuildSessionPose(transform.position, transform.rotation);
+            uint poseSeq = ++ownerSeq;
             localHeld = false;
+            pendingGrab = false;
             networkBlocked = false;
             ClearInterpolationBuffer();
 
-            BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
-            NetworkManager manager = boot != null ? boot.NetworkManager : null;
             if (manager == null || !manager.IsListening)
             {
                 ApplyManipulatorOwnership();
                 return;
             }
 
-            // 补发一帧可靠落点（held=false），接收端硬对齐，避免停在插值中间态
-            SendPoseFrame(true);
-
-            if (manager.IsHost)
+            if (manager.IsServer)
             {
-                BpfObjectStateRegistry.Set(id, false, 0, 0);
+                if (runtime != null)
+                {
+                    runtime.ReleaseHostLocal(id);
+                }
+
                 ApplyManipulatorOwnership();
-                BroadcastResult(true, false, 0);
                 BpfNetLog.Info(LogTag, "release_executed", "Host 本地释放：" + id);
                 return;
             }
 
+            if (runtime == null || !SendInteractiveRequest(manager, runtime, false,
+                    finalPose[0], finalPose[1], finalPose[2], finalPose[3], finalPose[4],
+                    finalPose[5], finalPose[6], poseSeq))
+            {
+                BpfNetLog.Warning(LogTag, "release_request_failed", "释放请求发送失败：" + id);
+            }
+
+            ApplyManipulatorOwnership();
+        }
+
+        private bool SendInteractiveRequest(NetworkManager manager, BpfCollaborationRuntime runtime,
+            bool grab, float px, float py, float pz, float rx, float ry, float rz, float rw,
+            uint poseSeq = 0)
+        {
             BpfInteractiveRequestPayload payload = new BpfInteractiveRequestPayload
             {
                 clientId = manager.LocalClientId,
                 id = id,
-                grab = false,
+                grab = grab,
+                requestSeq = runtime.NextClientRequestSeq(),
+                expectedStateVersion = runtime.AppliedStateVersion,
+                actionKey = BpfCollabText.To64(grab ? "Release" : "Release"),
+                poseSeq = poseSeq,
+                finalPosX = px,
+                finalPosY = py,
+                finalPosZ = pz,
+                finalRotX = rx,
+                finalRotY = ry,
+                finalRotZ = rz,
+                finalRotW = rw,
             };
-
             try
             {
                 using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
                 {
                     writer.WriteNetworkSerializable(payload);
-                    BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.InteractiveRequest, writer, NetworkDelivery.Reliable);
+                    BpfNetSend.ToHostOrAll(manager, BpfNetMessage.InteractiveRequest, writer,
+                        NetworkDelivery.Reliable);
                 }
+
+                return true;
             }
             catch (System.Exception e)
             {
-                BpfNetLog.Warning(LogTag, "release_request_failed", e.Message);
+                BpfNetLog.Warning(LogTag, "interactive_request_failed", e.Message);
+                return false;
             }
+        }
 
-            ApplyManipulatorOwnership();
+        private static float[] BuildSessionPose(Vector3 localPos, Quaternion localRot)
+        {
+            BpfSessionTransform transform = BpfSessionCalibration.LocalTransform;
+            Vector3 pos = transform.valid ? transform.ApplyToPosition(localPos) : localPos;
+            Quaternion rot = transform.valid ? transform.ApplyToRotation(localRot) : localRot;
+            return new[] { pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w };
+        }
+
+        private void GrabPoseCapturedSafeReset()
+        {
+            grabPoseCaptured = false;
+            localHeld = false;
+            networkBlocked = false;
+            ClearInterpolationBuffer();
         }
 
         // ------------------------------------------------------------ 拥有者流
@@ -324,7 +407,14 @@ namespace Bpf.Networking
         /// </summary>
         private void UpdateOwnerStream()
         {
-            sendInterval = 1f / Mathf.Max(1f, sendHz);
+            float hz = sendHz;
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                hz = runtime.ContinuousStateHz;
+            }
+
+            sendInterval = 1f / Mathf.Max(1f, hz);
             sendTimer += Time.deltaTime;
             if (sendTimer < sendInterval)
             {
@@ -340,7 +430,7 @@ namespace Bpf.Networking
             NetworkManager manager = BpfNetworkBootstrap.Instance != null
                 ? BpfNetworkBootstrap.Instance.NetworkManager
                 : null;
-            if (manager == null || !manager.IsListening)
+            if (manager == null || !manager.IsListening || manager.IsServer)
             {
                 return;
             }
@@ -354,6 +444,8 @@ namespace Bpf.Networking
                 ? sessionTransform.ApplyToRotation(transform.rotation)
                 : transform.rotation;
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            uint seq = ++ownerSeq;
             BpfInteractivePosePayload payload = new BpfInteractivePosePayload
             {
                 id = id,
@@ -365,7 +457,10 @@ namespace Bpf.Networking
                 rotZ = rotation.z,
                 rotW = rotation.w,
                 ownerClientId = manager.LocalClientId,
-                held = reliable ? false : true,
+                held = true,
+                epoch = runtime != null ? runtime.SessionEpoch : 0,
+                seq = seq,
+                flags = BpfInteractivePoseFlags.Held,
             };
 
             try
@@ -374,8 +469,7 @@ namespace Bpf.Networking
                 {
                     writer.WriteNetworkSerializable(payload);
                     BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.InteractivePose, writer,
-                        reliable ? NetworkDelivery.Reliable : NetworkDelivery.Unreliable);
+                        manager, BpfNetMessage.InteractivePose, writer, NetworkDelivery.Unreliable);
                 }
 
                 PoseFramesSent++;
@@ -388,7 +482,7 @@ namespace Bpf.Networking
 
         // ------------------------------------------------------------ 消息处理
 
-        /// <summary>Host 收到抓取/释放请求：仲裁后广播占用变更。</summary>
+        /// <summary>Host 收到抓取/释放请求：统一交给 BpfCollaborationRuntime 权威裁决。</summary>
         public static void HandleInteractiveRequest(ulong senderClientId, FastBufferReader reader)
         {
             reader.ReadNetworkSerializable(out BpfInteractiveRequestPayload payload);
@@ -405,70 +499,30 @@ namespace Bpf.Networking
                 BpfNetLog.Warning(LogTag, "request_identity_mismatch",
                     "抓取请求自报 clientId=" + payload.clientId
                     + "，实际发送者=" + senderClientId);
-                SendResult(payload.id, false, false, 0);
                 return;
             }
 
-            BpfInteractiveObject target = BpfInteractiveRegistry.Find(payload.id);
-            if (target == null)
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime == null)
             {
-                BpfNetLog.Warning(LogTag, "request_missing",
-                    "Host 没有该交互物体：" + payload.id);
-                SendResult(payload.id, false, false, 0);
+                BpfNetLog.Warning(LogTag, "runtime_missing", "缺少画面协作运行时，拒绝交互请求");
                 return;
             }
 
-            bool granted = true;
-            bool held = false;
-            ulong owner = 0;
-
-            if (payload.grab)
-            {
-                if (BpfObjectStateRegistry.TryGet(payload.id, out BpfObjectState existing)
-                    && existing.used && existing.ownerClientId != senderClientId)
-                {
-                    granted = false; // 被其他客户端占着
-                    held = true;
-                    owner = existing.ownerClientId;
-                    BpfNetLog.Warning(LogTag, "request_rejected",
-                        "对象已占用，拒绝 clientId=" + senderClientId + "：" + payload.id);
-                }
-                else
-                {
-                    BpfObjectStateRegistry.Set(payload.id, true, senderClientId, 1);
-                    held = true;
-                    owner = senderClientId;
-                    BpfNetLog.Info(LogTag, "request_granted",
-                        "批准 clientId=" + senderClientId + " 抓取：" + payload.id);
-                }
-            }
-            else
-            {
-                // 释放：仅拥有者可释放；未占用时幂等成功
-                if (BpfObjectStateRegistry.TryGet(payload.id, out BpfObjectState existing)
-                    && existing.used && existing.ownerClientId == senderClientId)
-                {
-                    BpfObjectStateRegistry.Set(payload.id, false, 0, 0);
-                    BpfNetLog.Info(LogTag, "request_released",
-                        "clientId=" + senderClientId + " 释放：" + payload.id);
-                }
-
-                granted = true;
-                held = false;
-                owner = 0;
-            }
-
-            SendResult(payload.id, granted, held, owner);
-
-            // Host 本机也要看到占用变化：Client 抓住时关闭 Host 的抓取门控，
-            // Client 释放后恢复。广播只到 Client，不会回到 Host 自己。
-            target.ApplyNetworkOwnership(held, owner);
+            runtime.HandleHostInteractiveRequest(senderClientId, payload);
         }
 
         /// <summary>全员收到占用变更广播。</summary>
         public static void HandleInteractiveResult(ulong senderClientId, FastBufferReader reader)
         {
             reader.ReadNetworkSerializable(out BpfInteractiveResultPayload payload);
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                runtime.HandleInteractiveResultPayload(payload);
+                return;
+            }
+
             BpfInteractiveRegistry.ApplyResult(
                 payload.id, payload.granted, payload.held, payload.ownerClientId);
         }
@@ -480,98 +534,37 @@ namespace Bpf.Networking
         public static void HandleInteractivePose(ulong senderClientId, FastBufferReader reader)
         {
             reader.ReadNetworkSerializable(out BpfInteractivePosePayload payload);
-
-            BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
-            NetworkManager manager = boot != null ? boot.NetworkManager : null;
-            if (manager == null || !manager.IsListening)
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
             {
-                return;
+                runtime.HandleInteractivePoseMessage(senderClientId, payload);
             }
-
-            // Host 转发：Client 拥有者的位姿流由 Host 广播给全员
-            // （NGO 纯客户端不能群发）。只转发"从远端客户端收到的"那一跳——
-            // Host 的 ToAll 会把消息本地直送回本机客户端（sender=本机），
-            // 若不排除这个回声就会无限自我转发直到栈溢出。
-            if (manager.IsServer
-                && senderClientId != manager.LocalClientId
-                && payload.ownerClientId != manager.LocalClientId)
-            {
-                try
-                {
-                    using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
-                    {
-                        writer.WriteNetworkSerializable(payload);
-                        manager.CustomMessagingManager.SendNamedMessageToAll(
-                            BpfNetMessage.InteractivePose, writer, NetworkDelivery.Unreliable);
-                    }
-                }
-                catch (System.Exception e)
-                {
-                    BpfNetLog.Warning(LogTag, "pose_relay_failed", e.Message);
-                }
-            }
-
-            if (payload.ownerClientId == manager.LocalClientId)
-            {
-                return; // 拥有者本机的回声，不插值自己的物体
-            }
-
-            BpfInteractiveRegistry.ApplyRemotePose(payload);
-        }
-
-        /// <summary>Host 广播占用变更（本地仲裁路径也走它，保持单一出口）。</summary>
-        private static void SendResult(
-            BpfObjectId id, bool granted, bool held, ulong ownerClientId)
-        {
-            NetworkManager manager = BpfNetworkBootstrap.Instance != null
-                ? BpfNetworkBootstrap.Instance.NetworkManager
-                : null;
-            if (manager == null || !manager.IsServer)
-            {
-                return;
-            }
-
-            BpfInteractiveResultPayload payload = new BpfInteractiveResultPayload
-            {
-                id = id,
-                granted = granted,
-                held = held,
-                ownerClientId = ownerClientId,
-            };
-
-            try
-            {
-                using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
-                {
-                    writer.WriteNetworkSerializable(payload);
-                    manager.CustomMessagingManager.SendNamedMessageToAll(
-                        BpfNetMessage.InteractiveResult, writer, NetworkDelivery.Reliable);
-                }
-            }
-            catch (System.Exception e)
-            {
-                BpfNetLog.Warning(LogTag, "result_send_failed", e.Message);
-            }
-        }
-
-        private void BroadcastResult(bool granted, bool held, ulong ownerClientId)
-        {
-            SendResult(id, granted, held, ownerClientId);
         }
 
         // ------------------------------------------------------------ 状态应用
 
-        /// <summary>应用 Host 的占用变更广播。</summary>
+        /// <summary>应用 Host 的占用变更广播（兼容入口，默认未锁定）。</summary>
         public void ApplyResult(bool granted, bool held, ulong ownerClientId)
+        {
+            ApplyResult(granted, held, ownerClientId, false);
+        }
+
+        /// <summary>应用 Host 的占用/锁定结果；锁定后忽略非最终位姿。</summary>
+        public void ApplyResult(bool granted, bool held, ulong ownerClientId, bool locked)
         {
             NetworkManager manager = NetworkManager.Singleton;
             ulong localId = manager != null && manager.IsListening ? manager.LocalClientId : 0;
 
             bool wasHeld = localHeld;
-            localHeld = held && ownerClientId == localId;
+            pendingGrab = false;
+            if (locked)
+            {
+                remoteLocked = true;
+            }
+
+            localHeld = granted && held && ownerClientId == localId;
             networkBlocked = held && ownerClientId != localId;
 
-            // 所有权变化或物体已释放：丢弃旧缓冲，避免下一段抓取从旧轨迹起跳
             if (!held || localHeld || wasHeld != localHeld)
             {
                 ClearInterpolationBuffer();
@@ -581,32 +574,44 @@ namespace Bpf.Networking
 
             if (granted)
             {
-                // 仲裁通过：抓取前位姿不再需要，避免之后误回弹。
                 grabPoseCaptured = false;
             }
 
             if (!granted)
             {
-                BpfNetLog.Warning(LogTag, "result_denied", "抓取请求被 Host 拒绝：" + id);
-                RestoreLocalGrab();
+                BpfNetLog.Warning(LogTag, "result_denied", "抓取请求被 Host 拒绝/撤销：" + id);
+                if (wasHeld)
+                {
+                    CancelSelectionOnly();
+                    localHeld = false;
+                    networkBlocked = false;
+                    grabPoseCaptured = false;
+                    ClearInterpolationBuffer();
+                    ApplyManipulatorOwnership();
+                }
+                else
+                {
+                    RestoreLocalGrab();
+                }
             }
         }
 
-        /// <summary>
-        /// Host 拒绝抓取时的本地回弹：先取消本机已成立的选择，再回到抓取前位姿。
-        /// MRTK 的 ObjectManipulator 没有 ForceEnd 接口，禁用组件会顺带取消选择，
-        /// 但会与 BpfInteractiveObject 的启用状态打架，因此走 XRI 的取消接口。
-        /// </summary>
-        private void RestoreLocalGrab()
+        private void CancelSelectionOnly()
         {
             if (manipulator != null && manipulator.isSelected)
             {
-                XRInteractionManager manager = manipulator.interactionManager;
-                if (manager != null)
+                XRInteractionManager interactionManager = manipulator.interactionManager;
+                if (interactionManager != null)
                 {
-                    manager.CancelInteractableSelection(manipulator);
+                    interactionManager.CancelInteractableSelection(manipulator);
                 }
             }
+        }
+
+        /// <summary>Host 拒绝抓取时的本地回弹：取消选择并回到抓取前位姿。</summary>
+        private void RestoreLocalGrab()
+        {
+            CancelSelectionOnly();
 
             if (grabPoseCaptured)
             {
@@ -622,6 +627,8 @@ namespace Bpf.Networking
             }
 
             localHeld = false;
+            pendingGrab = false;
+            networkBlocked = false;
             ClearInterpolationBuffer();
             ApplyManipulatorOwnership();
         }
@@ -637,9 +644,26 @@ namespace Bpf.Networking
         /// </summary>
         public void FeedRemotePose(BpfInteractivePosePayload payload)
         {
+            FeedRemotePose(payload, false);
+        }
+
+        public void FeedRemotePose(BpfInteractivePosePayload payload, bool forceHardAlign)
+        {
             if (localHeld)
             {
                 return; // 自己抓着，以本机 MRTK 驱动为准
+            }
+
+            bool isFinal = (payload.flags & BpfInteractivePoseFlags.Final) != 0;
+            bool isLocked = (payload.flags & BpfInteractivePoseFlags.Locked) != 0;
+            if (remoteLocked && !isFinal && !isLocked)
+            {
+                return;
+            }
+
+            if (isLocked)
+            {
+                remoteLocked = true;
             }
 
             BpfSessionTransform sessionTransform = BpfSessionCalibration.LocalTransform;
@@ -654,9 +678,9 @@ namespace Bpf.Networking
                 ? sessionTransform.ApplyInverseToRotation(rawRotation)
                 : rawRotation;
 
-            if (!payload.held)
+            if (forceHardAlign || isFinal || isLocked || !payload.held)
             {
-                // 释放落点：硬对齐，不留插值尾巴
+                // 释放/最终/锁定帧：硬对齐，不留插值尾巴
                 previousPosition = latestPosition = position;
                 previousRotation = latestRotation = rotation;
                 previousReceiveTime = latestReceiveTime = Time.time;
@@ -722,6 +746,78 @@ namespace Bpf.Networking
             NetworkManager manager = NetworkManager.Singleton;
             ulong localId = manager != null && manager.IsListening ? manager.LocalClientId : 0;
             networkBlocked = held && ownerClientId != localId;
+            ApplyManipulatorOwnership();
+        }
+
+        /// <summary>Host 应用权威占用结果，不改写 Host 自身拖拽输入。</summary>
+        public void ApplyHostClaimState(bool held, ulong ownerClientId)
+        {
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : NetworkManager.Singleton;
+            ulong localId = manager != null && manager.IsListening ? manager.LocalClientId : 0;
+            networkBlocked = held && ownerClientId != localId;
+            if (!held || ownerClientId != localId)
+            {
+                localHeld = false;
+            }
+
+            if (!held)
+            {
+                ClearInterpolationBuffer();
+            }
+
+            ApplyManipulatorOwnership();
+        }
+
+        /// <summary>Host 应用客户端上报或释放请求携带的权威位姿（直接应用，不插值）。</summary>
+        public void ApplyHostStreamPose(Vector3 localPosition, Quaternion localRotation)
+        {
+            transform.SetPositionAndRotation(localPosition, localRotation);
+            previousPosition = latestPosition = localPosition;
+            previousRotation = latestRotation = localRotation;
+            previousReceiveTime = latestReceiveTime = Time.time;
+            hasPrevious = true;
+        }
+
+        public void SetLocked(bool locked)
+        {
+            remoteLocked = locked;
+        }
+
+        /// <summary>快照/诊断读取当前本机变换与状态。</summary>
+        public void GetNetworkPose(out Vector3 localPosition, out Quaternion localRotation,
+            out bool held, out ulong ownerClientId, out uint seq, out byte flags)
+        {
+            localPosition = transform.position;
+            localRotation = transform.rotation;
+            NetworkManager manager = NetworkManager.Singleton;
+            ulong localId = manager != null && manager.IsListening ? manager.LocalClientId : 0;
+            held = localHeld || networkBlocked;
+            ownerClientId = localHeld ? localId : 0;
+            seq = ownerSeq;
+            flags = BpfInteractivePoseFlags.None;
+            if (remoteLocked)
+            {
+                flags |= BpfInteractivePoseFlags.Locked;
+            }
+
+            if (held)
+            {
+                flags |= BpfInteractivePoseFlags.Held;
+            }
+        }
+
+        public void ResetSessionState()
+        {
+            localHeld = false;
+            pendingGrab = false;
+            networkBlocked = false;
+            remoteLocked = false;
+            grabPoseCaptured = false;
+            ownerSeq = 0;
+            sendTimer = 0f;
+            ClearInterpolationBuffer();
             ApplyManipulatorOwnership();
         }
 

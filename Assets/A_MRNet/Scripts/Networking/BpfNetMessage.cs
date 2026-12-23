@@ -79,6 +79,46 @@ namespace Bpf.Networking
         /// 专用子状态（绘制、贴码、螺丝、配网检查点、工作流等）。
         /// </summary>
         public const string CollaborationState = "bpf/collab_state";
+
+        /// <summary>协议 v6：离散权威状态提交点（Host -> Client，可靠）。</summary>
+        public const string StateCommit = "bpf/state_commit";
+        /// <summary>协议 v6：客户端已应用版本确认（Client -> Host，可靠）。</summary>
+        public const string StateAck = "bpf/state_ack";
+        /// <summary>协议 v6：轻量状态心跳（Host -> Client，不可靠，5Hz）。</summary>
+        public const string SyncHeartbeat = "bpf/sync_heartbeat";
+        /// <summary>协议 v6：完整快照事务清单（Host -> Client，可靠）。</summary>
+        public const string SnapshotManifest = "bpf/snapshot_manifest";
+        /// <summary>协议 v6：纯视觉连续预览（如 M05 墨斗线，Host 转发，不可靠）。</summary>
+        public const string ContinuousPreview = "bpf/continuous_preview";
+    }
+
+    public static class BpfSnapshotSections
+    {
+        public const int Topic = 1;
+        public const int Modules = 2;
+        public const int Racks = 4;
+        public const int Objects = 8;
+        public const int Interactive = 16;
+        public const int All = Topic | Modules | Racks | Objects | Interactive;
+    }
+
+    public static class BpfInteractivePoseFlags
+    {
+        public const byte None = 0;
+        public const byte Held = 1;
+        public const byte Final = 2;
+        public const byte Locked = 4;
+        public const byte HostOrigin = 8;
+    }
+
+    public static class BpfSnapshotRequestReason
+    {
+        public const byte Initial = 0;
+        public const byte Desync = 1;
+        public const byte HashMismatch = 2;
+        public const byte SnapshotTimeout = 3;
+        public const byte SceneReady = 4;
+        public const byte ApplyFailed = 5;
     }
 
     public struct BpfRackSpawnRequestPayload : INetworkSerializable
@@ -128,6 +168,10 @@ namespace Bpf.Networking
         public bool held;
         public ulong ownerClientId;
 
+        // 协议 v6：跨会话与状态版本排序。
+        public int epoch;
+        public int stateVersion;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref runtimeInstanceId);
@@ -147,6 +191,8 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref rotW);
             serializer.SerializeValue(ref held);
             serializer.SerializeValue(ref ownerClientId);
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref stateVersion);
         }
     }
 
@@ -167,10 +213,14 @@ namespace Bpf.Networking
     public struct BpfRackDespawnPayload : INetworkSerializable
     {
         public ulong runtimeInstanceId;
+        public int epoch;
+        public int stateVersion;
 
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref runtimeInstanceId);
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref stateVersion);
         }
     }
 
@@ -211,6 +261,10 @@ namespace Bpf.Networking
         public bool stepCompleted;
         public bool accepted;
 
+        // 协议 v6：用于丢弃快照暂存期间的陈旧放置结果。
+        public int epoch;
+        public int stateVersion;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref runtimeInstanceId);
@@ -221,6 +275,8 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref targetIndex);
             serializer.SerializeValue(ref stepCompleted);
             serializer.SerializeValue(ref accepted);
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref stateVersion);
         }
     }
 
@@ -420,6 +476,10 @@ namespace Bpf.Networking
         /// <summary>当前模块/题目的专用状态（JSON 对象字符串）。</summary>
         public FixedString4096Bytes specialState;
 
+        // ---- 协议 v6 字段 ----
+        public int sessionEpoch;
+        public FixedString64Bytes snapshotId;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref epoch);
@@ -434,6 +494,8 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref isSnapshot);
             serializer.SerializeValue(ref formValues);
             serializer.SerializeValue(ref specialState);
+            serializer.SerializeValue(ref sessionEpoch);
+            serializer.SerializeValue(ref snapshotId);
         }
     }
 
@@ -476,6 +538,9 @@ namespace Bpf.Networking
         public FixedString4096Bytes stateJson;
         public bool isSnapshotPart;
 
+        // 协议 v6：所属会话纪元。
+        public int sessionEpoch;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref stateVersion);
@@ -486,6 +551,7 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref moduleKey);
             serializer.SerializeValue(ref stateJson);
             serializer.SerializeValue(ref isSnapshotPart);
+            serializer.SerializeValue(ref sessionEpoch);
         }
     }
 
@@ -518,6 +584,11 @@ namespace Bpf.Networking
         public int expectedStateVersion;
         public FixedString64Bytes actionKey;
 
+        // 协议 v6：Release 携带最终位姿，Host 应用后再释放占用。
+        public uint poseSeq;
+        public float finalPosX, finalPosY, finalPosZ;
+        public float finalRotX, finalRotY, finalRotZ, finalRotW;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref clientId);
@@ -526,6 +597,14 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref requestSeq);
             serializer.SerializeValue(ref expectedStateVersion);
             serializer.SerializeValue(ref actionKey);
+            serializer.SerializeValue(ref poseSeq);
+            serializer.SerializeValue(ref finalPosX);
+            serializer.SerializeValue(ref finalPosY);
+            serializer.SerializeValue(ref finalPosZ);
+            serializer.SerializeValue(ref finalRotX);
+            serializer.SerializeValue(ref finalRotY);
+            serializer.SerializeValue(ref finalRotZ);
+            serializer.SerializeValue(ref finalRotW);
         }
     }
 
@@ -540,12 +619,22 @@ namespace Bpf.Networking
         public bool held;
         public ulong ownerClientId;
 
+        // 协议 v6：占用结果排序与锁定。
+        public int epoch;
+        public int stateVersion;
+        public uint claimSeq;
+        public bool locked;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref id);
             serializer.SerializeValue(ref granted);
             serializer.SerializeValue(ref held);
             serializer.SerializeValue(ref ownerClientId);
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref stateVersion);
+            serializer.SerializeValue(ref claimSeq);
+            serializer.SerializeValue(ref locked);
         }
     }
 
@@ -561,6 +650,11 @@ namespace Bpf.Networking
         public ulong ownerClientId;
         public bool held;
 
+        // 协议 v6：每物体权威序号与最终/锁定标记。
+        public int epoch;
+        public uint seq;
+        public byte flags;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref id);
@@ -573,6 +667,9 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref rotW);
             serializer.SerializeValue(ref ownerClientId);
             serializer.SerializeValue(ref held);
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref seq);
+            serializer.SerializeValue(ref flags);
         }
     }
 
@@ -587,6 +684,10 @@ namespace Bpf.Networking
         public bool held;
         public ulong ownerClientId;
 
+        // 协议 v6：快照中的权威序号与锁定标记。
+        public uint seq;
+        public byte flags;
+
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
         {
             serializer.SerializeValue(ref id);
@@ -599,6 +700,118 @@ namespace Bpf.Networking
             serializer.SerializeValue(ref rotW);
             serializer.SerializeValue(ref held);
             serializer.SerializeValue(ref ownerClientId);
+            serializer.SerializeValue(ref seq);
+            serializer.SerializeValue(ref flags);
+        }
+    }
+
+    public struct BpfStateCommitPayload : INetworkSerializable
+    {
+        public int epoch;
+        public int stateVersion;
+        public ulong stateHash;
+        public bool isSnapshot;
+        public FixedString64Bytes snapshotId;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref stateVersion);
+            serializer.SerializeValue(ref stateHash);
+            serializer.SerializeValue(ref isSnapshot);
+            serializer.SerializeValue(ref snapshotId);
+        }
+    }
+
+    public struct BpfStateAckPayload : INetworkSerializable
+    {
+        public ulong clientId;
+        public int epoch;
+        public int appliedStateVersion;
+        public ulong stateHash;
+        public bool snapshotReady;
+        public FixedString64Bytes nodeName;
+        public FixedString64Bytes topicName;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref clientId);
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref appliedStateVersion);
+            serializer.SerializeValue(ref stateHash);
+            serializer.SerializeValue(ref snapshotReady);
+            serializer.SerializeValue(ref nodeName);
+            serializer.SerializeValue(ref topicName);
+        }
+    }
+
+    public struct BpfSyncHeartbeatPayload : INetworkSerializable
+    {
+        public int epoch;
+        public int stateVersion;
+        public ulong stateHash;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref stateVersion);
+            serializer.SerializeValue(ref stateHash);
+        }
+    }
+
+    public struct BpfSnapshotManifestPayload : INetworkSerializable
+    {
+        public int epoch;
+        public int stateVersion;
+        public ulong stateHash;
+        public FixedString64Bytes snapshotId;
+        public int sectionMask;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref stateVersion);
+            serializer.SerializeValue(ref stateHash);
+            serializer.SerializeValue(ref snapshotId);
+            serializer.SerializeValue(ref sectionMask);
+        }
+    }
+
+    public struct BpfSnapshotRequestPayload : INetworkSerializable
+    {
+        public int epoch;
+        public int appliedStateVersion;
+        public ulong stateHash;
+        public bool isReconnect;
+        public byte reason;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref appliedStateVersion);
+            serializer.SerializeValue(ref stateHash);
+            serializer.SerializeValue(ref isReconnect);
+            serializer.SerializeValue(ref reason);
+        }
+    }
+
+    public struct BpfContinuousPreviewPayload : INetworkSerializable
+    {
+        public int epoch;
+        public uint seq;
+        public FixedString64Bytes channel;
+        public BpfObjectId handleId;
+        public bool active;
+        public FixedString512Bytes stateJson;
+
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
+        {
+            serializer.SerializeValue(ref epoch);
+            serializer.SerializeValue(ref seq);
+            serializer.SerializeValue(ref channel);
+            serializer.SerializeValue(ref handleId);
+            serializer.SerializeValue(ref active);
+            serializer.SerializeValue(ref stateJson);
         }
     }
 

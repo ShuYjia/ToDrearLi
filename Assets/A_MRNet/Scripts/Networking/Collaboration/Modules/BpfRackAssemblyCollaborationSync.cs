@@ -97,17 +97,18 @@ namespace Bpf.Networking
             return state;
         }
 
-        public void ApplyRemoteState(string stateJson, int stateVersion)
+        public bool ApplyRemoteState(string stateJson, int stateVersion)
         {
-            if (string.IsNullOrEmpty(stateJson)) return;
+            if (string.IsNullOrEmpty(stateJson)) return true;
             TexCore_RackAssemblyController controller = FindController();
-            if (controller == null) return;
+            if (controller == null) return false;
 
             int stepIndex = BpfCollabJson.GetInt(stateJson, "stepIndex", controller.ActiveStepIndex);
             bool active = BpfCollabJson.GetBool(stateJson, "active", controller.IsStepActive);
             string stepName = BpfCollabJson.Get(stateJson, "stepName", string.Empty);
             List<int> completed = ParseInts(BpfCollabJson.Get(stateJson, "completed", string.Empty));
             controller.ApplyCollaborationState(stepIndex, active, completed, stepName);
+            return true;
         }
 
         public void OnRoomReset()

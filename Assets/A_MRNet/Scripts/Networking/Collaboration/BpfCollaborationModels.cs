@@ -600,6 +600,23 @@ namespace Bpf.Networking
             return owners.TryGetValue(objectKey ?? string.Empty, out owner);
         }
 
+        public void SetOwner(string objectKey, ulong ownerClientId)
+        {
+            if (string.IsNullOrEmpty(objectKey))
+            {
+                return;
+            }
+
+            if (ownerClientId == 0)
+            {
+                owners.Remove(objectKey);
+            }
+            else
+            {
+                owners[objectKey] = ownerClientId;
+            }
+        }
+
         public bool ReleaseByOwner(ulong clientId)
         {
             List<string> keys = null;
@@ -836,8 +853,8 @@ namespace Bpf.Networking
         /// <summary>Host 调用：捕获本模块当前权威状态 JSON。</summary>
         string CaptureState();
 
-        /// <summary>Client（及应用 Server 副本）调用：应用 Host 权威状态。</summary>
-        void ApplyRemoteState(string stateJson, int stateVersion);
+        /// <summary>Client（及应用 Server 副本）调用：应用 Host 权威状态；失败返回 false 供快照事务重试。</summary>
+        bool ApplyRemoteState(string stateJson, int stateVersion);
 
         /// <summary>离开房间/重连时恢复为可重新进入的单机状态。</summary>
         void OnRoomReset();

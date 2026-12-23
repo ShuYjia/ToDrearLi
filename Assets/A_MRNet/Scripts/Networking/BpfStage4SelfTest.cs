@@ -107,7 +107,7 @@ namespace Bpf.Networking
             io.transform.position = movedTo;
             yield return new WaitForSeconds(0.7f); // 10Hz ≈ 7 帧
             int framesDelta = BpfInteractiveObject.PoseFramesSent - framesBefore;
-            Check("G3 拥有者位姿流持续发送（10Hz）", framesDelta >= 5,
+            Check("G3 拥有者位姿流持续发送（25Hz）", framesDelta >= 10,
                 "frames=" + framesDelta);
             Check("G3 发送不影响本机 Transform",
                 Vector3.Distance(io.transform.position, movedTo) < 0.001f,
@@ -250,9 +250,12 @@ namespace Bpf.Networking
         }
 
         /// <summary>构造一条位姿流消息并直接喂给接收 handler（模拟远端拥有者）。</summary>
+        private static uint remotePoseSequence;
+
         private static void FeedRemotePose(
             BpfObjectId id, Vector3 position, Quaternion rotation, ulong owner, bool held)
         {
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
             BpfInteractivePosePayload payload = new BpfInteractivePosePayload
             {
                 id = id,
@@ -265,16 +268,15 @@ namespace Bpf.Networking
                 rotW = rotation.w,
                 ownerClientId = owner,
                 held = held,
+                epoch = runtime != null ? runtime.SessionEpoch : 0,
+                seq = ++remotePoseSequence,
+                flags = held
+                    ? (byte)(BpfInteractivePoseFlags.Held | BpfInteractivePoseFlags.HostOrigin)
+                    : (byte)(BpfInteractivePoseFlags.Final | BpfInteractivePoseFlags.HostOrigin),
             };
 
-            using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
-            {
-                writer.WriteNetworkSerializable(payload);
-                byte[] bytes = writer.ToArray();
-                FastBufferReader reader = new FastBufferReader(bytes, Allocator.Temp);
-                BpfInteractiveObject.HandleInteractivePose(FakeRemoteClient, reader);
-                reader.Dispose();
-            }
+            // 模拟收到 Host 广播的已仲裁连续流/最终帧，走客户端统一应用入口。
+            BpfInteractiveRegistry.ApplyRemotePose(payload, !held);
         }
 
         /// <summary>构造一条音视频事件消息并直接喂给接收 handler（模拟 Host 广播）。</summary>

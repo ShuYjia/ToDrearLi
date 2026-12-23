@@ -129,14 +129,25 @@ namespace Bpf.Networking
             return map.Count > 0 ? BpfCollabJson.Serialize(map) : string.Empty;
         }
 
-        public void ApplyRemoteState(string stateJson, int stateVersion)
+        public bool ApplyRemoteState(string stateJson, int stateVersion)
         {
             EnsureReferences();
-            if (string.IsNullOrEmpty(stateJson)) return;
+            if (string.IsNullOrEmpty(stateJson)) return true;
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
-            if (map.Count == 0) return;
+            if (map.Count == 0) return true;
 
             string seqJson = ExtractWithPrefix(map, "s.");
+            if (!string.IsNullOrEmpty(seqJson) && screwSequence == null)
+            {
+                return false;
+            }
+
+            if (map.ContainsKey("b.activeKey") && backpack == null &&
+                string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
             if (screwSequence != null && !string.IsNullOrEmpty(seqJson))
             {
                 screwSequence.ApplyCollaborationState(seqJson, stateVersion);
@@ -154,6 +165,8 @@ namespace Bpf.Networking
                     BpfCollabJson.Get(stateJson, "b.activeKey", string.Empty),
                     BpfCollabJson.Get(stateJson, "b.summonedKey", string.Empty));
             }
+
+            return true;
         }
 
         public void OnRoomReset()

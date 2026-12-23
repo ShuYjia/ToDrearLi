@@ -345,6 +345,12 @@ namespace Bpf.Networking
                 return;
             }
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                runtime.LockHostTransform(interactable.transform);
+            }
+
             BpfRackPlacementResultPayload payload = new BpfRackPlacementResultPayload
             {
                 runtimeInstanceId = interactable.RuntimeInstanceId,
@@ -355,6 +361,8 @@ namespace Bpf.Networking
                 targetIndex = targetIndex,
                 stepCompleted = stepCompleted,
                 accepted = true,
+                epoch = runtime != null ? runtime.SessionEpoch : 0,
+                stateVersion = runtime != null ? runtime.StateVersion : 0,
             };
 
             try
@@ -398,9 +406,12 @@ namespace Bpf.Networking
                 return;
             }
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
             BpfRackDespawnPayload payload = new BpfRackDespawnPayload
             {
                 runtimeInstanceId = runtimeInstanceId,
+                epoch = runtime != null ? runtime.SessionEpoch : 0,
+                stateVersion = runtime != null ? runtime.StateVersion : 0,
             };
 
             try
@@ -422,22 +433,11 @@ namespace Bpf.Networking
 
         // ------------------------------------------------------------ 晚加入 / 重试
 
-        /// <summary>Host：把当前所有存活动态实例发给指定客户端（先于交互快照）。</summary>
-        public static void SendSnapshotTo(ulong clientId)
+        /// <summary>Host：采集所有存活动态实例，由运行时统一打包进快照事务。</summary>
+        public static List<BpfRackAssemblyEntityPayload> CollectSnapshotEntities()
         {
-            if (!TryGetSession(out BpfNetworkBootstrap boot, out NetworkManager manager))
-            {
-                return;
-            }
-
-            if (!manager.IsServer || manager.CustomMessagingManager == null)
-            {
-                return;
-            }
-
             List<BpfRackAssemblyEntityPayload> entities =
                 new List<BpfRackAssemblyEntityPayload>();
-
             for (int c = 0; c < Controllers.Count; c++)
             {
                 TexCore_RackAssemblyController controller = Controllers[c];
@@ -466,26 +466,94 @@ namespace Bpf.Networking
                 }
             }
 
+            return entities;
+        }
+
+        /// <summary>兼容旧调用：交给运行时统一快照事务，不再独立发送。</summary>
+        public static void SendSnapshotTo(ulong clientId)
+        {
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                runtime.SendFullSnapshotTo(clientId);
+            }
+        }
+
+        public static void SendSnapshotPart(ulong clientId, int epoch, string snapshotId, int version,
+            int partIndex, int partCount, List<BpfRackAssemblyEntityPayload> entities)
+        {
+            NetworkManager manager = BpfNetworkBootstrap.Instance != null
+                ? BpfNetworkBootstrap.Instance.NetworkManager
+                : null;
+            if (manager == null || !manager.IsServer || manager.CustomMessagingManager == null)
+            {
+                return;
+            }
+
             try
             {
                 using (FastBufferWriter writer = new FastBufferWriter(4096, Allocator.Temp))
                 {
-                    writer.WriteValueSafe(entities.Count);
-                    for (int i = 0; i < entities.Count; i++)
+                    int count = entities != null ? entities.Count : 0;
+                    writer.WriteValueSafe(count);
+                    writer.WriteValueSafe(epoch);
+                    writer.WriteValueSafe(BpfCollabText.To64(snapshotId));
+                    writer.WriteValueSafe(version);
+                    writer.WriteValueSafe(partIndex);
+                    writer.WriteValueSafe(partCount);
+                    for (int i = 0; i < count; i++)
                     {
                         writer.WriteNetworkSerializable(entities[i]);
                     }
 
-                    manager.CustomMessagingManager.SendNamedMessage(
-                        BpfNetMessage.RackSnapshot, clientId, writer, NetworkDelivery.Reliable);
+                    manager.CustomMessagingManager.SendNamedMessage(BpfNetMessage.RackSnapshot,
+                        clientId, writer, NetworkDelivery.Reliable);
                 }
-
-                BpfNetLog.Info(LogTag, "snapshot_sent",
-                    "已向 clientId=" + clientId + " 发送货架快照（" + entities.Count + " 个实例）");
             }
             catch (System.Exception e)
             {
-                BpfNetLog.Warning(LogTag, "snapshot_failed", e.Message);
+                BpfNetLog.Warning(LogTag, "snapshot_send_failed", e.Message);
+            }
+        }
+
+        /// <summary>快照事务提交时应用暂存货架列表并移除多余本地副本。</summary>
+        public static void ApplySnapshotEntities(List<BpfRackAssemblyEntityPayload> entities)
+        {
+            HashSet<ulong> keep = new HashSet<ulong>();
+            if (entities != null)
+            {
+                for (int i = 0; i < entities.Count; i++)
+                {
+                    keep.Add(entities[i].runtimeInstanceId);
+                    ApplyOrQueueSpawn(entities[i]);
+                }
+            }
+
+            List<ulong> existing = new List<ulong>(KnownInstances);
+            for (int i = 0; i < existing.Count; i++)
+            {
+                ulong id = existing[i];
+                if (keep.Contains(id) || PendingSpawns.ContainsKey(id))
+                {
+                    continue;
+                }
+
+                KnownInstances.Remove(id);
+                for (int c = 0; c < Controllers.Count; c++)
+                {
+                    TexCore_RackAssemblyController controller = Controllers[c];
+                    if (controller == null)
+                    {
+                        continue;
+                    }
+
+                    GameObject target = controller.FindSpawnedObject(id);
+                    if (target != null)
+                    {
+                        controller.RemoveReplicatedObject(target);
+                        break;
+                    }
+                }
             }
         }
 
@@ -495,43 +563,13 @@ namespace Bpf.Networking
             TryApplyPending(false);
         }
 
-        /// <summary>
-        /// Client 进入业务场景后主动补拉一次会话快照（复用既有请求通道）。
-        /// 连接时的快照可能早于场景/题目初始化，这里重新拉一次，配合待应用队列保证不漏。
-        /// </summary>
+        /// <summary>Client 主动补拉快照：转交统一运行时处理。</summary>
         public static void RequestSnapshotFromHost()
         {
-            if (!TryGetSession(out BpfNetworkBootstrap boot, out NetworkManager manager)
-                || manager.IsServer
-                || manager.CustomMessagingManager == null)
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
             {
-                return;
-            }
-
-            if (boot.SessionPhase != BpfSessionPhase.Playing)
-            {
-                return;
-            }
-
-            try
-            {
-                BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
-                using (FastBufferWriter writer = new FastBufferWriter(32, Allocator.Temp))
-                {
-                    writer.WriteValueSafe(manager.LocalClientId);
-                    writer.WriteValueSafe(runtime != null ? runtime.AppliedStateVersion : 0);
-                    writer.WriteValueSafe(snapshotRequestedOnce);
-                    BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.SessionSnapshotRequest, writer,
-                        NetworkDelivery.Reliable);
-                }
-
-                snapshotRequestedOnce = true;
-                BpfNetLog.Info(LogTag, "snapshot_requested", "进入业务场景后补拉会话快照");
-            }
-            catch (System.Exception e)
-            {
-                BpfNetLog.Warning(LogTag, "snapshot_request_failed", e.Message);
+                runtime.RequestSnapshotNow(BpfSnapshotRequestReason.SceneReady);
             }
         }
 
@@ -694,6 +732,24 @@ namespace Bpf.Networking
                 return;
             }
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                if (runtime.ShouldDropStaleAuthoritative(payload.epoch, payload.stateVersion))
+                {
+                    return;
+                }
+
+                runtime.DeferWhileStaging(() =>
+                {
+                    if (!runtime.ShouldDropStaleAuthoritative(payload.epoch, payload.stateVersion))
+                    {
+                        ApplyOrQueueSpawn(payload);
+                    }
+                });
+                return;
+            }
+
             ApplyOrQueueSpawn(payload);
         }
 
@@ -712,23 +768,35 @@ namespace Bpf.Networking
                 "召唤请求被 Host 拒绝：" + reason);
         }
 
-        /// <summary>Client：晚加入货架快照（重放幂等）。</summary>
+        /// <summary>Client：晚加入货架快照分片，交由运行时快照事务暂存后原子应用。</summary>
         public static void HandleSnapshot(ulong senderClientId, FastBufferReader reader)
         {
             reader.ReadValueSafe(out int count);
+            reader.ReadValueSafe(out int epoch);
+            reader.ReadValueSafe(out FixedString64Bytes snapshotId);
+            reader.ReadValueSafe(out int version);
+            reader.ReadValueSafe(out int partIndex);
+            reader.ReadValueSafe(out int partCount);
 
             if (BlockOnServer("snapshot"))
             {
                 return;
             }
 
+            List<BpfRackAssemblyEntityPayload> items =
+                new List<BpfRackAssemblyEntityPayload>(Mathf.Max(0, count));
             for (int i = 0; i < count; i++)
             {
                 reader.ReadNetworkSerializable(out BpfRackAssemblyEntityPayload payload);
-                ApplyOrQueueSpawn(payload);
+                items.Add(payload);
             }
 
-            BpfNetLog.Info(LogTag, "snapshot_applied", "已处理货架快照 " + count + " 个实例");
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                runtime.HandleRackSnapshotSection(epoch, snapshotId.ToString(), version,
+                    partIndex, partCount, items);
+            }
         }
 
         public static void HandleDespawn(ulong senderClientId, FastBufferReader reader)
@@ -740,6 +808,23 @@ namespace Bpf.Networking
                 return;
             }
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                if (runtime.ShouldDropStaleAuthoritative(payload.epoch, payload.stateVersion))
+                {
+                    return;
+                }
+
+                runtime.DeferWhileStaging(() => ApplyDespawnPayload(payload));
+                return;
+            }
+
+            ApplyDespawnPayload(payload);
+        }
+
+        private static void ApplyDespawnPayload(BpfRackDespawnPayload payload)
+        {
             ulong id = payload.runtimeInstanceId;
             KnownInstances.Remove(id);
             PendingSpawns.Remove(id);
@@ -871,6 +956,7 @@ namespace Bpf.Networking
         private static void SendPlacementRejected(NetworkManager manager, ulong senderClientId,
             in BpfRackPlacementRequestPayload payload)
         {
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
             BpfRackPlacementResultPayload rejected = new BpfRackPlacementResultPayload
             {
                 runtimeInstanceId = payload.runtimeInstanceId,
@@ -881,6 +967,8 @@ namespace Bpf.Networking
                 targetIndex = -1,
                 stepCompleted = false,
                 accepted = false,
+                epoch = runtime != null ? runtime.SessionEpoch : 0,
+                stateVersion = runtime != null ? runtime.StateVersion : 0,
             };
 
             try
@@ -909,6 +997,29 @@ namespace Bpf.Networking
                 return;
             }
 
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            if (runtime != null)
+            {
+                if (runtime.ShouldDropStaleAuthoritative(payload.epoch, payload.stateVersion))
+                {
+                    return;
+                }
+
+                runtime.DeferWhileStaging(() =>
+                {
+                    if (!runtime.ShouldDropStaleAuthoritative(payload.epoch, payload.stateVersion))
+                    {
+                        ApplyPlacementResultPayload(payload);
+                    }
+                });
+                return;
+            }
+
+            ApplyPlacementResultPayload(payload);
+        }
+
+        private static void ApplyPlacementResultPayload(BpfRackPlacementResultPayload payload)
+        {
             if (!payload.accepted)
             {
                 NotifyBlocked("放置未被主机接受");
@@ -1153,6 +1264,9 @@ namespace Bpf.Networking
             GameObject spawned)
         {
             BpfRackAssemblyEntityPayload payload = Describe(controller, item, spawned);
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
+            payload.epoch = runtime != null ? runtime.SessionEpoch : 0;
+            payload.stateVersion = runtime != null ? runtime.StateVersion : 0;
 
             try
             {

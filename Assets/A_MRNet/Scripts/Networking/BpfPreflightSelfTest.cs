@@ -162,7 +162,7 @@ namespace Bpf.Networking
             grabObj.transform.position = new Vector3(1f, 1.5f, 1.5f);
             yield return new WaitForSeconds(0.7f);
             int framesDelta = BpfInteractiveObject.PoseFramesSent - framesBefore;
-            Check("P6 位姿流持续发送（10Hz）", framesDelta >= 5, "frames=" + framesDelta);
+            Check("P6 位姿流持续发送（25Hz）", framesDelta >= 10, "frames=" + framesDelta);
 
             grabObj.EndLocalRelease();
             yield return new WaitForSeconds(0.2f);
@@ -373,8 +373,11 @@ namespace Bpf.Networking
             right.transform.localPosition = new Vector3(0.25f, -0.25f, 0.4f);
         }
 
+        private static uint remotePoseSequence;
+
         private static void FeedRemotePose(BpfObjectId id, Vector3 position, ulong owner, bool held)
         {
+            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
             BpfInteractivePosePayload payload = new BpfInteractivePosePayload
             {
                 id = id,
@@ -387,16 +390,15 @@ namespace Bpf.Networking
                 rotW = 1f,
                 ownerClientId = owner,
                 held = held,
+                epoch = runtime != null ? runtime.SessionEpoch : 0,
+                seq = ++remotePoseSequence,
+                flags = held
+                    ? (byte)(BpfInteractivePoseFlags.Held | BpfInteractivePoseFlags.HostOrigin)
+                    : (byte)(BpfInteractivePoseFlags.Final | BpfInteractivePoseFlags.HostOrigin),
             };
 
-            using (FastBufferWriter writer = new FastBufferWriter(256, Allocator.Temp))
-            {
-                writer.WriteNetworkSerializable(payload);
-                byte[] bytes = writer.ToArray();
-                FastBufferReader reader = new FastBufferReader(bytes, Allocator.Temp);
-                BpfInteractiveObject.HandleInteractivePose(FakeRemoteClient, reader);
-                reader.Dispose();
-            }
+            // 模拟收到 Host 广播的已仲裁连续流/最终帧，走客户端统一应用入口。
+            BpfInteractiveRegistry.ApplyRemotePose(payload, !held);
         }
 
         private static bool ReadBridgeFlag(string fieldName)

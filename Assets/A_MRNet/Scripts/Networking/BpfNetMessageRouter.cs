@@ -50,11 +50,21 @@ namespace Bpf.Networking
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.InteractionRequest, BpfTexCoreNetworkBridge.HandleInteractionRequest);
             messaging.RegisterNamedMessageHandler(
-                BpfNetMessage.TopicState, BpfTexCoreNetworkBridge.HandleTopicState);
+                BpfNetMessage.TopicState, BpfCollaborationRuntime.HandleTopicStateMessage);
             messaging.RegisterNamedMessageHandler(
-                BpfNetMessage.ObjectSnapshot, BpfTexCoreNetworkBridge.HandleObjectSnapshot);
+                BpfNetMessage.ObjectSnapshot, BpfCollaborationRuntime.HandleObjectSnapshotMessage);
             messaging.RegisterNamedMessageHandler(
-                BpfNetMessage.SessionSnapshotRequest, BpfTexCoreNetworkBridge.HandleSnapshotRequest);
+                BpfNetMessage.SessionSnapshotRequest, BpfCollaborationRuntime.HandleSessionSnapshotRequestMessage);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.StateCommit, BpfCollaborationRuntime.HandleStateCommitMessage);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.StateAck, BpfCollaborationRuntime.HandleStateAckMessage);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.SyncHeartbeat, BpfCollaborationRuntime.HandleSyncHeartbeatMessage);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.SnapshotManifest, BpfCollaborationRuntime.HandleSnapshotManifestMessage);
+            messaging.RegisterNamedMessageHandler(
+                BpfNetMessage.ContinuousPreview, BpfCollaborationRuntime.HandleContinuousPreviewMessage);
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.InteractiveRequest, BpfInteractiveObject.HandleInteractiveRequest);
             messaging.RegisterNamedMessageHandler(
@@ -80,9 +90,9 @@ namespace Bpf.Networking
             messaging.RegisterNamedMessageHandler(
                 BpfNetMessage.RackPlacementResult, BpfRackAssemblyNetwork.HandlePlacementResult);
             messaging.RegisterNamedMessageHandler(
-                BpfNetMessage.BusinessResult, BpfTexCoreNetworkBridge.HandleBusinessResult);
+                BpfNetMessage.BusinessResult, BpfCollaborationRuntime.HandleBusinessResultMessage);
             messaging.RegisterNamedMessageHandler(
-                BpfNetMessage.CollaborationState, BpfTexCoreNetworkBridge.HandleCollaborationState);
+                BpfNetMessage.CollaborationState, BpfCollaborationRuntime.HandleCollaborationStateMessage);
 
             registered = true;
             BpfNetLog.Info(LogTag, "handlers_registered",

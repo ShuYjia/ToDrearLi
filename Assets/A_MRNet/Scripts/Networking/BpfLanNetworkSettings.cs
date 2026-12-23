@@ -30,20 +30,43 @@ namespace Bpf.Networking
 
         [Header("版本")]
         [Tooltip("协议版本。载荷结构变更时必须 +1，旧客户端将被拒绝。")]
-        public int protocolVersion = 5;
+        public int protocolVersion = 6;
 
         /// <summary>当前协议版本常量，供测试与连接审批统一引用。</summary>
-        public const int CurrentProtocolVersion = 5;
+        public const int CurrentProtocolVersion = 6;
 
         public string appVersion = "1.0.0";
         public string contentVersion = "1.0.0";
 
         [Header("同步频率")]
-        [Tooltip("姿态同步频率（Hz），不可靠传输。")]
+        [Tooltip("旧版位姿同步频率兼容字段；仅当 continuousStateHz <= 0 时回退读取。")]
         public float poseSyncHz = 25f;
 
-        [Tooltip("Host 权威状态镜像推送周期（秒）。")]
-        public float stateMirrorInterval = 0.5f;
+        [Tooltip("连续物体/绘制预览同步频率（Hz），不可靠传输。")]
+        public float continuousStateHz = 25f;
+
+        [Tooltip("Host 轻量状态心跳频率（Hz）。")]
+        public float topicHeartbeatHz = 5f;
+
+        [Tooltip("客户端快照请求/确认超时周期（秒）。")]
+        public float snapshotRetrySeconds = 1f;
+
+        [Tooltip("客户端超过该时长未收到有效权威状态时触发重同步（秒）。")]
+        public float desyncTimeoutSeconds = 1f;
+
+        [Tooltip("关键状态未确认时的定向重发次数上限。")]
+        public int reliableStateRetryCount = 2;
+
+        public float EffectiveContinuousHz =>
+            continuousStateHz > 0f ? Mathf.Clamp(continuousStateHz, 1f, 60f) : Mathf.Clamp(poseSyncHz, 1f, 60f);
+
+        public float EffectiveHeartbeatHz => Mathf.Clamp(topicHeartbeatHz, 1f, 20f);
+
+        public float EffectiveSnapshotRetrySeconds => Mathf.Clamp(snapshotRetrySeconds, 0.1f, 30f);
+
+        public float EffectiveDesyncTimeoutSeconds => Mathf.Clamp(desyncTimeoutSeconds, 0.2f, 30f);
+
+        public int EffectiveReliableStateRetryCount => Mathf.Clamp(reliableStateRetryCount, 0, 5);
 
         [Header("超时")]
         [Tooltip("加入房间超时（秒）：StartClient 后这么久没连上就报错回退。")]
@@ -95,7 +118,8 @@ namespace Bpf.Networking
             return "LAN max=" + maxPlayers + " port=" + gameplayPort
                 + "/" + discoveryPort + " proto=" + protocolVersion
                 + " app=" + appVersion + " content=" + contentVersion
-                + " pose=" + poseSyncHz + "Hz mirror=" + stateMirrorInterval + "s";
+                + " continuous=" + EffectiveContinuousHz + "Hz heartbeat=" + EffectiveHeartbeatHz
+                + "Hz retry=" + EffectiveSnapshotRetrySeconds + "s";
         }
 
         private void OnEnable()

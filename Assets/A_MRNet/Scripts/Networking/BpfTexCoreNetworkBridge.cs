@@ -20,12 +20,6 @@ namespace Bpf.Networking
     {
         private const string LogTag = "Bpf|TexCoreBridge";
 
-        [Tooltip("兼容旧模式的镜像间隔（秒）；协议 v5 由运行时即时可靠广播。")]
-        [SerializeField] private float mirrorInterval = 0.5f;
-
-        [Tooltip("兼容旧模式的快照重试间隔（秒）。")]
-        [SerializeField] private float snapshotRetryInterval = 2f;
-
         public static BpfTexCoreNetworkBridge Instance { get; private set; }
 
         /// <summary>诊断用：Host 放行执行（含代客户端执行）的业务点击次数。</summary>
@@ -38,19 +32,6 @@ namespace Bpf.Networking
         /// Host 代客户端执行业务点击/模块请求时置位，避免占用表把代执行重入误拒。
         /// </summary>
         private static bool executingForClient;
-
-        private float nextMirrorTime;
-        private int stateEpoch;
-        private int lastMirroredEpoch = -1;
-
-        // Client 侧保留字段（自测与旧路径使用）；实际应用由 BpfCollaborationRuntime 负责。
-        private bool hasRemoteTopicState;
-        private BpfTopicStatePayload remoteTopicState;
-
-        // Client 侧旧模式快照请求
-        private bool snapshotRequested;
-        private float nextSnapshotRequestTime;
-        private int snapshotRequestCount;
 
         private float lastSwitchTime;
         private string lastSwitchTarget;
@@ -88,38 +69,17 @@ namespace Bpf.Networking
                 return;
             }
 
-            if (boot.NetworkManager.IsHost)
-            {
-                // 协议 v5：由 BpfCollaborationRuntime 即时同步；仅运行时缺失时回退旧周期镜像。
-                if (BpfCollaborationRuntime.Instance == null)
-                {
-                    MirrorTopicStateToClients();
-                }
-            }
-            else
-            {
-                // 货架动态副本可能在步骤就绪前就收到描述，这里做有界重试。
-                BpfRackAssemblyNetwork.Tick();
-                if (BpfCollaborationRuntime.Instance == null)
-                {
-                    RequestLateJoinSnapshot(boot);
-                    ApplyRemoteTopicStateLegacy();
-                }
-            }
+            // 货架动态副本可能在步骤就绪前就收到描述，这里做有界重试。
+            BpfRackAssemblyNetwork.Tick();
         }
 
         private void ResetSessionState()
         {
-            if (!hasRemoteTopicState && lastMirroredEpoch < 0 && !snapshotRequested
-                && snapshotRequestCount == 0 && lastStepRequestTimes.Count == 0)
+            if (lastStepRequestTimes.Count == 0 && lastSwitchTarget == null)
             {
                 return;
             }
 
-            hasRemoteTopicState = false;
-            lastMirroredEpoch = -1;
-            snapshotRequested = false;
-            snapshotRequestCount = 0;
             lastSwitchTarget = null;
             lastStepRequestTimes.Clear();
         }
@@ -348,11 +308,8 @@ namespace Bpf.Networking
             BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
             if (runtime == null)
             {
-                if (Instance != null)
-                {
-                    Instance.HandleRequestWithoutRuntime(senderClientId, payload, envelope);
-                }
-
+                BpfNetLog.Warning(LogTag, "request_blocked",
+                    "协作运行时尚未就绪，拒绝 clientId=" + senderClientId + " 的请求：" + payload.id);
                 return;
             }
 
@@ -407,7 +364,8 @@ namespace Bpf.Networking
                         return ExecuteModuleOrCompletion(request, payload, activePanel);
                     case BpfOperationKind.Grab:
                     case BpfOperationKind.Release:
-                        return ExecuteClaimOperation(request);
+                        // 抓取/释放统一走 BpfInteractiveObject 的连续交互通道，桥接不再维护第二套占用路径。
+                        return BpfAuthorityExecutionResult.Reject("interactive_channel_required");
                     case BpfOperationKind.Draw:
                     case BpfOperationKind.QrPaste:
                     case BpfOperationKind.Placement:
@@ -649,45 +607,6 @@ namespace Bpf.Networking
             }
         }
 
-        private static BpfAuthorityExecutionResult ExecuteClaimOperation(in BpfRequestEnvelope request)
-        {
-            BpfCollaborationAuthority authority = BpfCollaborationRuntime.Instance != null
-                ? BpfCollaborationRuntime.Instance.Authority
-                : null;
-            if (authority == null)
-            {
-                return BpfAuthorityExecutionResult.Reject("authority_missing");
-            }
-
-            string key = request.ObjectId.ToString();
-            if (string.IsNullOrEmpty(key))
-            {
-                key = request.ActionKey ?? string.Empty;
-            }
-
-            if (request.Operation == BpfOperationKind.Grab)
-            {
-                ulong owner;
-                if (!authority.Claims.TryAcquire(key, request.SenderClientId, out owner))
-                {
-                    return BpfAuthorityExecutionResult.Reject("object_held_by_" + owner);
-                }
-
-                BpfObjectStateRegistry.TryGet(request.ObjectId, out BpfObjectState existing);
-                BpfObjectStateRegistry.Set(request.ObjectId, true, request.SenderClientId, existing.value + 1);
-                return BpfAuthorityExecutionResult.Ok(true, key);
-            }
-
-            if (!authority.Claims.Release(key, request.SenderClientId))
-            {
-                return BpfAuthorityExecutionResult.Reject("not_claim_owner");
-            }
-
-            BpfObjectStateRegistry.TryGet(request.ObjectId, out BpfObjectState released);
-            BpfObjectStateRegistry.Set(request.ObjectId, false, 0, released.value + 1);
-            return BpfAuthorityExecutionResult.Ok(true, key);
-        }
-
         // ------------------------------------------------------------ 旧路径（01 等）
 
         private static void HandleLegacyInteractionRequest(BpfNetworkBootstrap boot, ulong senderClientId,
@@ -742,24 +661,6 @@ namespace Bpf.Networking
 
             BpfNetLog.Info(LogTag, "request_executed",
                 "Host 代 clientId=" + senderClientId + " 执行（旧路径）：" + payload.id);
-        }
-
-        /// <summary>运行时缺失时的最小权威执行回退（仅单元测试/极端初始化顺序）。</summary>
-        private void HandleRequestWithoutRuntime(ulong senderClientId,
-            in BpfInteractionRequestPayload payload, in BpfRequestEnvelope envelope)
-        {
-            PanelTopicBase activePanel = BpfStepAuthority.ResolveActiveTopicPanel();
-            executingForClient = true;
-            try
-            {
-                ExecuteSupportedRequest(BpfNetworkBootstrap.Instance, envelope, payload, activePanel);
-            }
-            finally
-            {
-                executingForClient = false;
-            }
-
-            MirrorTopicStateToClients();
         }
 
         /// <summary>
@@ -819,319 +720,6 @@ namespace Bpf.Networking
             }
 
             return byName;
-        }
-
-        // ------------------------------------------------------------ Client 接收
-
-        public static void HandleTopicState(ulong senderClientId, FastBufferReader reader)
-        {
-            reader.ReadNetworkSerializable(out BpfTopicStatePayload payload);
-
-            if (Instance == null)
-            {
-                return;
-            }
-
-            if (payload.stateVersion > 0)
-            {
-                if (payload.stateVersion < Instance.lastMirroredEpoch)
-                {
-                    return;
-                }
-
-                Instance.lastMirroredEpoch = payload.stateVersion;
-            }
-            else
-            {
-                if (payload.epoch < Instance.lastMirroredEpoch)
-                {
-                    return;
-                }
-
-                Instance.lastMirroredEpoch = payload.epoch;
-            }
-
-            Instance.remoteTopicState = payload;
-            Instance.hasRemoteTopicState = true;
-
-            if (BpfCollaborationRuntime.Instance != null)
-            {
-                BpfCollaborationRuntime.Instance.HandleTopicStatePayload(payload);
-            }
-        }
-
-        public static void HandleCollaborationState(ulong senderClientId, FastBufferReader reader)
-        {
-            reader.ReadNetworkSerializable(out BpfCollaborationStatePayload payload);
-            if (BpfCollaborationRuntime.Instance != null)
-            {
-                BpfCollaborationRuntime.Instance.HandleCollaborationStatePayload(payload);
-            }
-        }
-
-        public static void HandleBusinessResult(ulong senderClientId, FastBufferReader reader)
-        {
-            reader.ReadNetworkSerializable(out BpfBusinessResultPayload payload);
-            if (BpfCollaborationRuntime.Instance != null)
-            {
-                BpfCollaborationRuntime.Instance.HandleBusinessResultPayload(payload);
-            }
-            else if (Instance != null)
-            {
-                BpfNetLog.Info(LogTag, "business_result",
-                    "seq=" + payload.requestSeq + " accepted=" + payload.accepted
-                    + " v" + payload.stateVersion + " reason=" + payload.reason);
-            }
-        }
-
-        // ------------------------------------------------------------ 旧镜像/快照回退
-
-        private void MirrorTopicStateToClients()
-        {
-            if (Time.time < nextMirrorTime)
-            {
-                return;
-            }
-
-            nextMirrorTime = Time.time + mirrorInterval;
-            SendTopicStateToAllFallback();
-        }
-
-        private void SendTopicStateToAllFallback()
-        {
-            NetworkManager manager = BpfNetworkBootstrap.Instance != null
-                ? BpfNetworkBootstrap.Instance.NetworkManager
-                : null;
-            CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
-            if (messaging == null)
-            {
-                return;
-            }
-
-            if (BpfCollaborationRuntime.Instance != null)
-            {
-                BpfCollaborationRuntime.Instance.BroadcastTopicState(false);
-                return;
-            }
-
-            PanelTopicBase panel = BpfStepAuthority.ResolveActiveTopicPanel();
-            BpfTopicStatePayload payload = new BpfTopicStatePayload
-            {
-                epoch = ++stateEpoch,
-                stepIndex = panel != null ? panel.stepIndex : 0,
-                haveScore = panel != null ? panel.haveScore : 0,
-                errorNum = panel != null ? panel.errorNum : 0,
-                isSubmit = panel != null && panel.isSubmit,
-                topicName = BpfCollabText.To64(panel != null && panel.datas != null ? panel.datas.name : string.Empty),
-                nodeName = BpfCollabText.To64(panel != null && panel.controlPlane != null &&
-                    panel.controlPlane.datas != null ? panel.controlPlane.datas.name : string.Empty),
-                selection = BpfCollabText.To512(panel != null ? panel.BuildSelectionState() : string.Empty),
-                stateVersion = 0,
-                isSnapshot = false,
-                formValues = BpfCollabText.To512(panel != null ? panel.BuildFormValues() : string.Empty),
-                specialState = BpfCollabText.To4096(panel != null ? panel.BuildSpecialState() : string.Empty),
-            };
-
-            try
-            {
-                using (FastBufferWriter writer = new FastBufferWriter(8192, Allocator.Temp))
-                {
-                    writer.WriteNetworkSerializable(payload);
-                    messaging.SendNamedMessageToAll(
-                        BpfNetMessage.TopicState, writer, NetworkDelivery.Reliable);
-                }
-            }
-            catch (Exception e)
-            {
-                BpfNetLog.Warning(LogTag, "mirror_failed", e.Message);
-            }
-        }
-
-        private void ApplyRemoteTopicStateLegacy()
-        {
-            if (!hasRemoteTopicState)
-            {
-                return;
-            }
-
-            string remoteTopic = remoteTopicState.topicName.ToString();
-            PanelTopicBase panel = BpfStepAuthority.ResolveActiveTopicPanel();
-            bool topicMismatch = panel != null && panel.datas != null
-                && !string.IsNullOrEmpty(remoteTopic) && panel.datas.name != remoteTopic;
-
-            if (panel == null || topicMismatch)
-            {
-                BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
-                if (runtime != null)
-                {
-                    runtime.TrySwitchRemoteFlow(remoteTopicState.nodeName.ToString(), remoteTopic);
-                }
-
-                return;
-            }
-
-            panel.ApplyNetworkState(
-                remoteTopicState.stepIndex,
-                remoteTopicState.haveScore,
-                remoteTopicState.errorNum,
-                remoteTopicState.isSubmit,
-                remoteTopicState.selection.ToString(),
-                remoteTopicState.formValues.ToString(),
-                remoteTopicState.specialState.ToString());
-        }
-
-        private void RequestLateJoinSnapshot(BpfNetworkBootstrap boot)
-        {
-            if (snapshotRequested || hasRemoteTopicState)
-            {
-                return;
-            }
-
-            if (boot.SessionPhase != BpfSessionPhase.Playing)
-            {
-                return;
-            }
-
-            if (Time.time < nextSnapshotRequestTime)
-            {
-                return;
-            }
-
-            nextSnapshotRequestTime = Time.time + snapshotRetryInterval;
-            if (snapshotRequestCount >= 5)
-            {
-                snapshotRequested = true;
-                return;
-            }
-
-            snapshotRequestCount++;
-
-            NetworkManager manager = boot.NetworkManager;
-            CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
-            if (messaging == null)
-            {
-                return;
-            }
-
-            try
-            {
-                using (FastBufferWriter writer = new FastBufferWriter(32, Allocator.Temp))
-                {
-                    writer.WriteValueSafe(manager.LocalClientId);
-                    writer.WriteValueSafe(0);
-                    writer.WriteValueSafe(false);
-                    BpfNetSend.ToHostOrAll(
-                        manager, BpfNetMessage.SessionSnapshotRequest, writer,
-                        NetworkDelivery.Reliable);
-                }
-
-                BpfNetLog.Info(LogTag, "snapshot_requested",
-                    "已请求会话快照（第 " + snapshotRequestCount + " 次）");
-            }
-            catch (Exception e)
-            {
-                BpfNetLog.Warning(LogTag, "snapshot_request_failed", e.Message);
-            }
-        }
-
-        /// <summary>
-        /// Host 收到晚加入/重连快照请求：
-        /// 固定顺序 TopicState(snapshot) → CollaborationState 分片 → RackSnapshot
-        /// → ObjectSnapshot → InteractiveSnapshot。
-        /// </summary>
-        public static void HandleSnapshotRequest(ulong senderClientId, FastBufferReader reader)
-        {
-            reader.ReadValueSafe(out ulong reportedClientId);
-            int lastAppliedVersion = 0;
-            bool isReconnect = false;
-            if (reader.Length - reader.Position >= 5)
-            {
-                reader.ReadValueSafe(out lastAppliedVersion);
-                reader.ReadValueSafe(out isReconnect);
-            }
-
-            BpfNetworkBootstrap boot = BpfNetworkBootstrap.Instance;
-            NetworkManager manager = boot != null ? boot.NetworkManager : null;
-            if (manager == null || !manager.IsServer)
-            {
-                return;
-            }
-
-            if (reportedClientId != senderClientId)
-            {
-                BpfNetLog.Warning(LogTag, "snapshot_identity_mismatch",
-                    "快照请求自报 clientId=" + reportedClientId + "，实际发送者=" + senderClientId);
-            }
-
-            BpfCollaborationRuntime runtime = BpfCollaborationRuntime.Instance;
-            if (runtime != null)
-            {
-                runtime.HandleClientSnapshotRequest(senderClientId, lastAppliedVersion, isReconnect);
-            }
-            else if (Instance != null)
-            {
-                Instance.SendTopicStateToAllFallback();
-                Instance.SendSnapshotTo(senderClientId);
-            }
-
-            BpfRackAssemblyNetwork.SendSnapshotTo(senderClientId);
-            if (runtime != null && Instance != null)
-            {
-                Instance.SendSnapshotTo(senderClientId);
-            }
-
-            BpfInteractiveRegistry.SendSnapshotTo(senderClientId);
-
-            BpfNetLog.Info(LogTag, "snapshot_served",
-                "已响应 clientId=" + senderClientId + " 的完整快照请求（reconnect=" + isReconnect + "）");
-        }
-
-        public void SendSnapshotTo(ulong clientId)
-        {
-            NetworkManager manager = BpfNetworkBootstrap.Instance.NetworkManager;
-            CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
-            if (messaging == null || !manager.IsServer)
-            {
-                return;
-            }
-
-            List<BpfObjectState> snapshot = BpfObjectStateRegistry.Snapshot();
-            try
-            {
-                using (FastBufferWriter writer = new FastBufferWriter(1024, Allocator.Temp))
-                {
-                    writer.WriteValueSafe(snapshot.Count);
-                    writer.WriteValueSafe(stateEpoch);
-                    foreach (BpfObjectState state in snapshot)
-                    {
-                        writer.WriteNetworkSerializable(state);
-                    }
-
-                    messaging.SendNamedMessage(
-                        BpfNetMessage.ObjectSnapshot, clientId, writer, NetworkDelivery.Reliable);
-                }
-            }
-            catch (Exception e)
-            {
-                BpfNetLog.Warning(LogTag, "snapshot_failed", e.Message);
-            }
-        }
-
-        public static void HandleObjectSnapshot(ulong senderClientId, FastBufferReader reader)
-        {
-            reader.ReadValueSafe(out int count);
-            reader.ReadValueSafe(out int epoch);
-
-            List<BpfObjectState> states = new List<BpfObjectState>();
-            for (int i = 0; i < count; i++)
-            {
-                reader.ReadNetworkSerializable(out BpfObjectState state);
-                states.Add(state);
-            }
-
-            BpfObjectStateRegistry.ApplySnapshot(states);
-            BpfNetLog.Info(LogTag, "snapshot_applied",
-                "已补齐 " + states.Count + " 条对象状态（epoch=" + epoch + "）");
         }
 
         private static GameObject FindObjectByName(string name)

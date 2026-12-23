@@ -20,10 +20,6 @@ namespace Bpf.Networking
         private TexCore_RackEntryWorkflowStep workflow;
         private TexCore_10BackpackController backpack;
         private readonly List<IBpfNetworkStepReporter> steps = new List<IBpfNetworkStepReporter>();
-        private Vector3 lastSentPosition;
-        private Quaternion lastSentRotation = Quaternion.identity;
-        private bool hasLastSentPose;
-        private float nextPoseRequestTime;
 
         private void OnEnable()
         {
@@ -77,59 +73,6 @@ namespace Bpf.Networking
                 (b as Component) != null ? (b as Component).name : string.Empty));
         }
 
-        private void Update()
-        {
-            if (!BpfCollaborationRequestApi.IsPlayingClient() || BpfStepAuthority.IsRemoteApplying)
-            {
-                return;
-            }
-
-            if (BpfStepAuthority.ActiveNodeName() != BpfCollaborationScope.M11)
-            {
-                return;
-            }
-
-            EnsureReferences();
-            if (workflow == null || !workflow.IsStepActive || workflow.IsCompleted)
-            {
-                hasLastSentPose = false;
-                return;
-            }
-
-            if (workflow.GuidanceState != RackEntryGuidanceState.MoveRackToEntryQr)
-            {
-                hasLastSentPose = false;
-                return;
-            }
-
-            Transform rack = workflow.RackTransform;
-            Vector3 position = rack.position;
-            Quaternion rotation = rack.rotation;
-            if (!hasLastSentPose)
-            {
-                lastSentPosition = position;
-                lastSentRotation = rotation;
-                hasLastSentPose = true;
-                return;
-            }
-
-            if (Time.unscaledTime < nextPoseRequestTime)
-            {
-                return;
-            }
-
-            if (Vector3.Distance(position, lastSentPosition) < 0.02f &&
-                Quaternion.Angle(rotation, lastSentRotation) < 2f)
-            {
-                return;
-            }
-
-            nextPoseRequestTime = Time.unscaledTime + 0.1f;
-            lastSentPosition = position;
-            lastSentRotation = rotation;
-            BpfCollaborationRequestApi.RequestModuleAction("M11", "RackPose", SerializePose(position, rotation));
-        }
-
         public bool TryHandleAuthorityRequest(in BpfRequestEnvelope request,
             out BpfAuthorityExecutionResult execution)
         {
@@ -158,23 +101,6 @@ namespace Bpf.Networking
                     }
 
                     execution = BpfAuthorityExecutionResult.Ok(true, "rack_summoned");
-                    return true;
-                case "RackPose":
-                    if (workflow == null)
-                    {
-                        execution = BpfAuthorityExecutionResult.Reject("m11_workflow_missing");
-                        return true;
-                    }
-
-                    Vector3 position = new Vector3(
-                        ReadFloat(data, "x"), ReadFloat(data, "y"), ReadFloat(data, "z"));
-                    Quaternion rotation = new Quaternion(
-                        ReadFloat(data, "qx"), ReadFloat(data, "qy"),
-                        ReadFloat(data, "qz"), ReadFloat(data, "qw", 1f));
-                    bool changed = workflow.ApplyCollaborationRackPose(position, rotation);
-                    execution = changed
-                        ? BpfAuthorityExecutionResult.Ok(true, SerializePose(position, rotation))
-                        : BpfAuthorityExecutionResult.Ok(false);
                     return true;
                 default:
                     execution = default;
@@ -219,22 +145,16 @@ namespace Bpf.Networking
             return BpfCollabJson.Serialize(map);
         }
 
-        public void ApplyRemoteState(string stateJson, int stateVersion)
+        public bool ApplyRemoteState(string stateJson, int stateVersion)
         {
             EnsureReferences();
-            if (string.IsNullOrEmpty(stateJson)) return;
+            if (string.IsNullOrEmpty(stateJson)) return true;
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
-            if (map.Count == 0) return;
+            if (map.Count == 0) return true;
 
             bool summoned = BpfCollabJson.GetBool(stateJson, "b.summoned", false);
             bool activeOwner = string.Equals(BpfStepAuthority.ActiveNodeName(), NodeName,
                 System.StringComparison.Ordinal);
-            if (backpack != null && activeOwner)
-            {
-                // 只有 M11 成为当前活动节点时才允许改写共享背包绑定。
-                TexCore_10BackpackController.ApplyRemoteBindingForCollaboration(workflow, summoned);
-            }
-
             Dictionary<string, string> workflowMap = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (KeyValuePair<string, string> pair in map)
             {
@@ -244,10 +164,25 @@ namespace Bpf.Networking
                 }
             }
 
+            if (workflowMap.Count > 0 && workflow == null)
+            {
+                return false;
+            }
+
+            if (activeOwner && map.ContainsKey("b.summoned") && backpack == null && workflow == null)
+            {
+                return false;
+            }
+
+            if (backpack != null && activeOwner)
+            {
+                // 只有 M11 成为当前活动节点时才允许改写共享背包绑定。
+                TexCore_10BackpackController.ApplyRemoteBindingForCollaboration(workflow, summoned);
+            }
+
             if (workflow != null && workflowMap.Count > 0)
             {
                 workflow.ApplyCollaborationState(BpfCollabJson.Serialize(workflowMap), stateVersion);
-                hasLastSentPose = false;
             }
 
             // 步骤完成视觉：按 Host 权威完成位补做远端完成（不触发本地请求/切题）。
@@ -269,6 +204,8 @@ namespace Bpf.Networking
                     }
                 }
             }
+
+            return true;
         }
 
         public void OnRoomReset()
@@ -276,27 +213,7 @@ namespace Bpf.Networking
             workflow = null;
             backpack = null;
             steps.Clear();
-            hasLastSentPose = false;
             referenceScanAttempted = false;
-        }
-
-        private static string SerializePose(Vector3 position, Quaternion rotation)
-        {
-            return BpfCollabJson.FromPairs(
-                "x", position.x.ToString("F4", CultureInfo.InvariantCulture),
-                "y", position.y.ToString("F4", CultureInfo.InvariantCulture),
-                "z", position.z.ToString("F4", CultureInfo.InvariantCulture),
-                "qx", rotation.x.ToString("F4", CultureInfo.InvariantCulture),
-                "qy", rotation.y.ToString("F4", CultureInfo.InvariantCulture),
-                "qz", rotation.z.ToString("F4", CultureInfo.InvariantCulture),
-                "qw", rotation.w.ToString("F4", CultureInfo.InvariantCulture));
-        }
-
-        private static float ReadFloat(string json, string key, float fallback = 0f)
-        {
-            float value;
-            return float.TryParse(BpfCollabJson.Get(json, key, fallback.ToString(CultureInfo.InvariantCulture)),
-                NumberStyles.Float, CultureInfo.InvariantCulture, out value) ? value : fallback;
         }
 
         private static string ExtractCommand(string actionKey)

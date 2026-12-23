@@ -86,7 +86,7 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
     public bool IsCompleted => completed;
     public Transform RackTransform => transform;
 
-    /// <summary>Host 捕获工作流阶段、目标进度、接驳/入位门禁与货架/机器人位姿。</summary>
+    /// <summary>Host 捕获工作流阶段、目标进度与接驳/入位门禁（位姿由连续物体通道同步）。</summary>
     public string CaptureCollaborationState()
     {
         System.Text.StringBuilder targets = new System.Text.StringBuilder();
@@ -96,10 +96,6 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
             targets.Append(targetPoints[i] != null && targetPoints[i].activeSelf ? '1' : '0');
         }
 
-        Vector3 rackPosition = transform.position;
-        Quaternion rackRotation = transform.rotation;
-        Vector3 robotPosition = robot != null ? robot.transform.position : Vector3.zero;
-        Quaternion robotRotation = robot != null ? robot.transform.rotation : Quaternion.identity;
         return BpfCollabJson.FromPairs(
             "guidance", ((int)guidance).ToString(),
             "guidanceName", guidance.ToString(),
@@ -109,14 +105,10 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
             "attached", attachedToRobot ? "True" : "False",
             "active", stepActive ? "True" : "False",
             "completed", completed ? "True" : "False",
-            "targets", targets.ToString(),
-            "rx", Format(rackPosition.x), "ry", Format(rackPosition.y), "rz", Format(rackPosition.z),
-            "rqx", Format(rackRotation.x), "rqy", Format(rackRotation.y),
-            "rqz", Format(rackRotation.z), "rqw", Format(rackRotation.w),
-            "gx", Format(robotPosition.x), "gy", Format(robotPosition.y), "gz", Format(robotPosition.z));
+            "targets", targets.ToString());
     }
 
-    /// <summary>Client 应用 Host 权威入场工作流状态：重建已入场副本、当前目标与位姿。</summary>
+    /// <summary>Client 应用 Host 权威入场工作流状态：重建已入场副本与当前目标。</summary>
     public void ApplyCollaborationState(string stateJson, int stateVersion)
     {
         if (string.IsNullOrEmpty(stateJson)) return;
@@ -157,13 +149,6 @@ public sealed class TexCore_RackEntryWorkflowStep : TexCore_InteracterBase,
             {
                 targetPoints[i].SetActive(i >= parsedTarget && !completed);
             }
-        }
-
-        ApplyPose(ReadVector(stateJson, "r", transform.position),
-            ReadRotation(stateJson, "rq", transform.rotation), true);
-        if (robot != null)
-        {
-            robot.transform.position = ReadVector(stateJson, "g", robot.transform.position);
         }
 
         SetGuidanceState(remoteGuidance);

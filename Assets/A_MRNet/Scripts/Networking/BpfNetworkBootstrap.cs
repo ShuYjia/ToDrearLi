@@ -490,18 +490,7 @@ namespace Bpf.Networking
                 }
 
                 SpawnPlayerAvatar(clientId);
-
-                // 晚加入：把 Host 侧已占用的业务对象状态补给它，避免重复点击。
-                if (texCoreBridge != null)
-                {
-                    texCoreBridge.SendSnapshotTo(clientId);
-                }
-
-                // 晚加入：抓取物位姿/占用补齐（场景 Transform 不随 NGO 快照恢复）。
-                // 货架动态副本必须先补，否则交互快照按 id 找不到刚召唤出来的部件。
-                BpfRackAssemblyNetwork.SendSnapshotTo(clientId);
-                BpfInteractiveRegistry.SendSnapshotTo(clientId);
-
+                // 晚加入的完整快照由 BpfCollaborationRuntime 在客户端 SceneReady 请求后统一发送。
                 return;
             }
 
@@ -526,11 +515,10 @@ namespace Bpf.Networking
                 // 断线释放：玩家对象由 NGO 自动清理，注册表与占用关系同步清。
                 BpfPlayerRegistry.NotifyDisconnected(clientId);
 
-                // 断线释放抓取物：它占用的物体归还给大家，并广播。
-                BpfInteractiveRegistry.ReleaseByOwner(clientId);
+                // 统一释放：抓取物归还、连续通道清理、占用表与同步跟踪一起收口。
                 if (collaborationRuntime != null)
                 {
-                    collaborationRuntime.Authority.OnClientDisconnected(clientId);
+                    collaborationRuntime.ReleaseClientOwnership(clientId);
                 }
 
                 return;
@@ -572,11 +560,9 @@ namespace Bpf.Networking
             // 新场景里的抓取物自动挂载联机组件（场景文件零改动）。
             BpfInteractiveRegistry.ScanActiveScene();
 
-            // Client 进入业务场景后补拉一次快照：连接时的快照可能早于场景与题目初始化。
-            if (settings != null && networkManager != null && !networkManager.IsServer
-                && scene.name == settings.businessSceneName)
+            if (collaborationRuntime != null && networkManager != null && networkManager.IsListening)
             {
-                BpfRackAssemblyNetwork.RequestSnapshotFromHost();
+                collaborationRuntime.NotifyLocalSceneReady(scene);
             }
         }
     }

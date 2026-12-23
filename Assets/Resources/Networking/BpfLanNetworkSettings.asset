@@ -16,11 +16,15 @@ MonoBehaviour:
   businessSceneName: 03SingleplayerScene
   gameplayPort: 7777
   discoveryPort: 47777
-  protocolVersion: 5
+  protocolVersion: 6
   appVersion: 1.0.0
   contentVersion: 1.0.0
   poseSyncHz: 25
-  stateMirrorInterval: 0.5
+  continuousStateHz: 25
+  topicHeartbeatHz: 5
+  snapshotRetrySeconds: 1
+  desyncTimeoutSeconds: 1
+  reliableStateRetryCount: 2
   joinTimeoutSeconds: 15
   discoveryScanSeconds: 5
   discoveryBroadcastSeconds: 1

@@ -249,15 +249,25 @@ namespace Bpf.Networking
             return BpfCollabJson.Serialize(map);
         }
 
-        public void ApplyRemoteState(string stateJson, int stateVersion)
+        public bool ApplyRemoteState(string stateJson, int stateVersion)
         {
             EnsureReferences();
-            if (string.IsNullOrEmpty(stateJson)) return;
+            if (string.IsNullOrEmpty(stateJson)) return true;
             Dictionary<string, string> map = BpfCollabJson.Parse(stateJson);
-            if (map.Count == 0) return;
+            if (map.Count == 0) return true;
 
             string drawState = ExtractWithPrefix(map, "d.");
             string qrState = ExtractWithPrefix(map, "q.");
+            if (!string.IsNullOrEmpty(drawState) && drawStep == null)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(qrState) && qrStep == null)
+            {
+                return false;
+            }
+
             if (drawStep != null && !string.IsNullOrEmpty(drawState))
             {
                 drawStep.ApplyCollaborationState(drawState, stateVersion);
@@ -267,6 +277,8 @@ namespace Bpf.Networking
             {
                 qrStep.ApplyCollaborationState(qrState, stateVersion);
             }
+
+            return true;
         }
 
         public void OnRoomReset()
