@@ -34,15 +34,22 @@ public class StepObjs
             if (stepScripts == null)
             {
                 stepScripts = new List<TexCore_InteracterBase>();
-                foreach (var item in stepObjs)
+                if (stepObjs != null)
                 {
-                    TexCore_InteracterBase[] s = item.GetComponents<TexCore_InteracterBase>();
-                    foreach (var items in s)
+                    foreach (var item in stepObjs)
                     {
-                        stepScripts.Add(items);
+                        if (item == null)
+                        {
+                            continue;
+                        }
+
+                        TexCore_InteracterBase[] s = item.GetComponents<TexCore_InteracterBase>();
+                        foreach (var items in s)
+                        {
+                            stepScripts.Add(items);
+                        }
                     }
                 }
-                    
             }
             return stepScripts;
         }
@@ -69,25 +76,102 @@ public class TexCore_StepObj : MonoBehaviour
 
     public TexCore_InteracterBase activeInteracter;
 
+    private bool hasLastContext;
+    private int lastNodeIndex;
+    private int lastTopicIndex;
+    private int lastStepIndex;
+
+    public bool HasLastStateContext => hasLastContext;
+
     private void Awake()
     {
         self = this;
+        NormalizeStepEnterTopics();
+    }
+
+    /// <summary>
+    /// 运行时兜底：让步骤树内每个报告器的 enterTopic 与所在位置保持一致，
+    /// 同时补齐非序列化的节点/题目索引，旧场景副本也遵守同一三态规则。
+    /// </summary>
+    private void NormalizeStepEnterTopics()
+    {
+        if (interacterObjs == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < interacterObjs.Count; i++)
+        {
+            NodeObjs node = interacterObjs[i];
+            if (node == null || node.nodeObjs == null)
+            {
+                continue;
+            }
+
+            for (int j = 0; j < node.nodeObjs.Count; j++)
+            {
+                TopicObjs topic = node.nodeObjs[j];
+                if (topic == null || topic.topicObjs == null)
+                {
+                    continue;
+                }
+
+                for (int a = 0; a < topic.topicObjs.Count; a++)
+                {
+                    StepObjs step = topic.topicObjs[a];
+                    if (step == null)
+                    {
+                        continue;
+                    }
+
+                    foreach (TexCore_InteracterBase item in step.StepScripts)
+                    {
+                        if (item == null)
+                        {
+                            continue;
+                        }
+
+                        EnterTopic enter = item.enterTopic;
+                        if (enter == null)
+                        {
+                            enter = new EnterTopic(node.nodePrefab, topic.topicPrefab, step.stepIndex);
+                            item.enterTopic = enter;
+                        }
+                        else
+                        {
+                            if (enter.enterNode == null)
+                            {
+                                enter.enterNode = node.nodePrefab;
+                            }
+
+                            if (enter.enterTopic == null)
+                            {
+                                enter.enterTopic = topic.topicPrefab;
+                            }
+
+                            enter.enterStep = step.stepIndex;
+                        }
+
+                        enter.nodeIndex = i;
+                        enter.topicIndex = j;
+                    }
+                }
+            }
+        }
     }
 
     public void OnEnable()
     {
-        
         TexCore_EventCenter.AddListener<int, int, int>(TexCore_EventType.设置物体状态, MessageState);
         TexCore_EventCenter.AddListener<int, int, int>(TexCore_EventType.触发物体, Trigger);
-
-
     }
-    public void OnDisabel()
+
+    public void OnDisable()
     {
-        
         TexCore_EventCenter.RemoveListener<int, int, int>(TexCore_EventType.设置物体状态, MessageState);
         TexCore_EventCenter.RemoveListener<int, int, int>(TexCore_EventType.触发物体, Trigger);
     }
+
     void OnDestroy()
     {
         if (self == this)
@@ -97,80 +181,137 @@ public class TexCore_StepObj : MonoBehaviour
 
         TexCore_EventCenter.RemoveAllListener();
     }
+
+    /// <summary>
+    /// 按当前节点/题目/步骤统一刷新步骤物体：
+    /// 之前步骤已完成，当前步骤等待触发，之后步骤未完成。
+    /// </summary>
     public void MessageState(int _node, int _topic, int _step)
     {
+        if (!TryCacheContext(_node, _topic, _step))
+        {
+            return;
+        }
+
+        ApplyStateForContext(_node, _topic, _step);
+    }
+
+    /// <summary>
+    /// 按最近一次有效的节点/题目/步骤上下文重新应用步骤状态。
+    /// 供 M02/M05 等运行时替换 StepObjs 绑定后立即刷新显隐。
+    /// </summary>
+    public bool ReapplyCurrentState()
+    {
+        if (!hasLastContext || !TryCacheContext(lastNodeIndex, lastTopicIndex, lastStepIndex))
+        {
+            return false;
+        }
+
+        ApplyStateForContext(lastNodeIndex, lastTopicIndex, lastStepIndex);
+        return true;
+    }
+
+    private bool TryCacheContext(int node, int topic, int step)
+    {
+        if (interacterObjs == null || node < 0 || node >= interacterObjs.Count || topic < 0 || step < 0)
+        {
+            return false;
+        }
+
+        NodeObjs nodeObjs = interacterObjs[node];
+        if (nodeObjs == null || nodeObjs.nodeObjs == null ||
+            topic >= nodeObjs.nodeObjs.Count)
+        {
+            return false;
+        }
+
+        TopicObjs topicObjs = nodeObjs.nodeObjs[topic];
+        if (topicObjs == null || topicObjs.topicObjs == null)
+        {
+            return false;
+        }
+
+        // 允许 step == Count 表示整个题目已走完，其余越界上下文视为无效。
+        if (step > topicObjs.topicObjs.Count)
+        {
+            return false;
+        }
+
+        hasLastContext = true;
+        lastNodeIndex = node;
+        lastTopicIndex = topic;
+        lastStepIndex = step;
+        return true;
+    }
+
+    private void ApplyStateForContext(int node, int topic, int step)
+    {
+        HashSet<TexCore_InteracterBase> applied = new HashSet<TexCore_InteracterBase>();
         for (int i = 0; i < interacterObjs.Count; i++)
         {
-            for (int j = 0; j < interacterObjs[i].nodeObjs.Count; j++)
+            NodeObjs nodeObjs = interacterObjs[i];
+            if (nodeObjs == null || nodeObjs.nodeObjs == null)
             {
-                for (int a = 0; a < interacterObjs[i].nodeObjs[j].topicObjs.Count; a++)
-                {
-
-                    //print(string.Format( "node:{0}  topic:{1}  step:{2}",i,j,a));
-
-                    foreach (var item in interacterObjs[i].nodeObjs[j].topicObjs[a].StepScripts)
-                    {
-                        int nodeState = _node.CompareTo(i);//确定是不是当前node
-                        int topicState = _topic.CompareTo(j);
-                        int stepState = _step.CompareTo(interacterObjs[i].nodeObjs[j].topicObjs[a].stepIndex);
-                        if (nodeState == 0 && topicState == 0 && stepState == 0)//正在做当前题
-                        {
-
-                        }
-                        else if (nodeState < 0 || (nodeState == 0 && topicState < 0) || (nodeState == 0 && topicState == 0 && stepState < 0))   //正在做之前的题
-                        {
-
-                        }
-                        else if (nodeState > 0 || (nodeState == 0 && topicState > 0) || (nodeState == 0 && topicState == 0 && stepState > 0))//正在做之后的题
-                        {
-                            item.SetState(FinishState.已完成);
-                            //print("执行" + item.transform.parent.name + "__" + item.state);
-                        }
-
-                    }
-                }
+                continue;
             }
-        }
-        for (int i = interacterObjs.Count - 1; i >= 0; i--)
-        {
-            for (int j = interacterObjs[i].nodeObjs.Count - 1; j >= 0; j--)
+
+            for (int j = 0; j < nodeObjs.nodeObjs.Count; j++)
             {
-                for (int a = interacterObjs[i].nodeObjs[j].topicObjs.Count - 1; a >= 0; a--)
+                TopicObjs topicObjs = nodeObjs.nodeObjs[j];
+                if (topicObjs == null || topicObjs.topicObjs == null)
                 {
+                    continue;
+                }
 
-                    //print(string.Format("node:{0}  topic:{1}  step:{2}", i, j, a));
-                    foreach (var item in interacterObjs[i].nodeObjs[j].topicObjs[a].StepScripts)
+                for (int a = 0; a < topicObjs.topicObjs.Count; a++)
+                {
+                    StepObjs stepObjs = topicObjs.topicObjs[a];
+                    if (stepObjs == null)
                     {
-                        int nodeState = _node.CompareTo(i);//确定是不是当前node
-                        int topicState = _topic.CompareTo(j);
-                        int stepState = _step.CompareTo(interacterObjs[i].nodeObjs[j].topicObjs[a].stepIndex);
+                        continue;
+                    }
 
-                        if (nodeState == 0 && topicState == 0 && stepState == 0)//正在做当前题
-                        {
-                            item.SetState(FinishState.等待触发);
-                            //print("执行" + item.transform.parent.name + "__" + item.state);
-                        }
-                        else if (nodeState < 0 || (nodeState == 0 && topicState < 0) || (nodeState == 0 && topicState == 0 && stepState < 0))   //正在做之前的题
-                        {
-                            item.SetState(FinishState.未完成);
-                            //print("执行" + item.transform.parent.name + "__" + item.state);
-                        }
-                        else if (nodeState > 0 || (nodeState == 0 && topicState > 0) || (nodeState == 0 && topicState == 0 && stepState > 0))//正在做之后的题
-                        {
+                    int relation = CompareContext(node, topic, step, i, j, stepObjs.stepIndex);
+                    FinishState desired = relation < 0
+                        ? FinishState.已完成
+                        : relation == 0
+                            ? FinishState.等待触发
+                            : FinishState.未完成;
 
+                    foreach (TexCore_InteracterBase item in stepObjs.StepScripts)
+                    {
+                        if (item == null || !applied.Add(item))
+                        {
+                            continue;
                         }
 
-
+                        item.SetState(desired);
                     }
                 }
             }
         }
     }
 
+    private static int CompareContext(int currentNode, int currentTopic, int currentStep,
+        int node, int topic, int step)
+    {
+        if (node != currentNode)
+        {
+            return node < currentNode ? -1 : 1;
+        }
+
+        if (topic != currentTopic)
+        {
+            return topic < currentTopic ? -1 : 1;
+        }
+
+        return step.CompareTo(currentStep);
+    }
+
     /// <summary>
     /// Client 侧网络追平：Host 已经走过的步骤在本机标记为“用户已完成”。
-    /// 框架的 MessageState 会把当前步骤之前的报告器置成“未完成”，导致前置条件
-    /// （WasCompletedByUser）永远不满足，客户端只能看到锁死的后续步骤。
+    /// 步骤显隐由 MessageState 的三态映射统一处理，这里补齐前置条件所需的
+    /// WasCompletedByUser 标记，避免客户端后续步骤被锁死。
     /// </summary>
     public void ApplyNetworkStepProgress(int nodeIndex, int topicIndex, int currentStep)
     {

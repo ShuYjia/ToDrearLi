@@ -95,11 +95,11 @@ public class TexCore_InteracterBase : MonoBehaviour
         }
         else if (nodeState < 0 || (nodeState == 0 && topicState < 0) || (nodeState == 0 && topicState == 0 && stepState < 0))   //正在做之前的题
         {
-            SetState(FinishState.未完成);
+            SetState(FinishState.已完成);
         }
         else if (nodeState > 0 || (nodeState == 0 && topicState > 0) || (nodeState == 0 && topicState == 0 && stepState > 0))//正在做之后的题
         {
-            SetState(FinishState.已完成);
+            SetState(FinishState.未完成);
         }
         BpfLog.Info(BpfLogCategory.Input, "tex_core_interacter_base.message_state", gameObject.name + state);
     }

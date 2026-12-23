@@ -184,6 +184,7 @@ public sealed class TexCore_M05LevelBootstrap : MonoBehaviour
             };
         }
         topic.topicObjs = steps;
+        stepObjects.ReapplyCurrentState();
     }
 
     private static T GetOrAdd<T>(GameObject target) where T : Component

@@ -1295,6 +1295,7 @@ public sealed class TexCore_M02ServerInstallBootstrap : MonoBehaviour
             nodeIndex = m02NodeIndex,
             topicIndex = topicIndex
         };
+        stepObjects.ReapplyCurrentState();
     }
 
     private void NormalizeTopicSteps(string topicName, int expectedCount)

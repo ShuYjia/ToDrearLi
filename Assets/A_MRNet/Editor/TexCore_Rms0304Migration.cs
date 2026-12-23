@@ -327,7 +327,14 @@ public static class TexCore_Rms0304Migration
 
             TexCore_PressableButtonStep step = buttonGo.GetComponent<TexCore_PressableButtonStep>();
             if (step == null) step = buttonGo.AddComponent<TexCore_PressableButtonStep>();
-            step.enterTopic = new EnterTopic(nodeAsset, topicAsset, i);
+            foreach (TexCore_InteracterBase interacter in buttonGo.GetComponents<TexCore_InteracterBase>())
+            {
+                if (interacter != null)
+                {
+                    interacter.enterTopic = new EnterTopic(nodeAsset, topicAsset, i);
+                    EditorUtility.SetDirty(interacter);
+                }
+            }
             step.enabled = true;
 
             buttonObjects[i] = buttonGo;

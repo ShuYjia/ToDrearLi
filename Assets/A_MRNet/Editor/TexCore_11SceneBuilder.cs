@@ -515,6 +515,40 @@ internal static class TexCore_11SceneBuilder
         }
 
         node.nodeObjs = topics.ToList();
+        foreach (TopicObjs topic in node.nodeObjs)
+        {
+            if (topic == null || topic.topicObjs == null)
+            {
+                continue;
+            }
+
+            foreach (StepObjs step in topic.topicObjs)
+            {
+                if (step == null || step.stepObjs == null)
+                {
+                    continue;
+                }
+
+                foreach (GameObject stepObject in step.stepObjs)
+                {
+                    if (stepObject == null)
+                    {
+                        continue;
+                    }
+
+                    foreach (TexCore_InteracterBase interacter in stepObject.GetComponents<TexCore_InteracterBase>())
+                    {
+                        if (interacter == null)
+                        {
+                            continue;
+                        }
+
+                        interacter.enterTopic = new EnterTopic(node.nodePrefab, topic.topicPrefab, step.stepIndex);
+                        EditorUtility.SetDirty(interacter);
+                    }
+                }
+            }
+        }
         EditorUtility.SetDirty(tree);
     }
 

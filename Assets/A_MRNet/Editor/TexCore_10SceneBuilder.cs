@@ -448,6 +448,18 @@ internal static class TexCore_10SceneBuilder
         topic.topicObjs = new List<StepObjs>();
         for (int i = 0; i < steps.Count; i++)
         {
+            if (steps[i] != null)
+            {
+                foreach (TexCore_InteracterBase interacter in steps[i].GetComponents<TexCore_InteracterBase>())
+                {
+                    if (interacter != null)
+                    {
+                        interacter.enterTopic = new EnterTopic(node.nodePrefab, topic.topicPrefab, i);
+                        EditorUtility.SetDirty(interacter);
+                    }
+                }
+            }
+
             topic.topicObjs.Add(new StepObjs
             {
                 stepIndex = i,
